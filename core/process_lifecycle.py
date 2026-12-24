@@ -6,6 +6,7 @@ from ctypes import wintypes
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -77,6 +78,7 @@ class ScopedProcessGuard:
         self._job_handle: int | None = None
         self._ollama_proc: subprocess.Popen[bytes] | None = None
         self._ctrl_handler_ref = None  # Giữ tham chiếu tránh GC thu hồi callback ctypes
+        self._shutdown_lock = threading.Lock()
         self._cleaned = False
 
     def setup(self) -> None:
@@ -205,9 +207,10 @@ class ScopedProcessGuard:
 
     def shutdown_all(self) -> None:
         """Dừng triệt để toàn bộ tiến trình ngầm (Ollama + llama-server) để trả lại 100% VRAM."""
-        if self._cleaned:
-            return
-        self._cleaned = True
+        with self._shutdown_lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
 
         if self._ollama_proc and self._ollama_proc.poll() is None:
             try:

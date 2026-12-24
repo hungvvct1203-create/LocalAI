@@ -31,6 +31,7 @@
   const chatForm = document.getElementById("chatForm");
   const messageInput = document.getElementById("messageInput");
   const sendBtn = document.getElementById("sendBtn");
+  const stopBtn = document.getElementById("stopBtn");
   const attachBtn = document.getElementById("attachBtn");
   const thinkToggleBtn = document.getElementById("thinkToggleBtn");
   const fileInput = document.getElementById("fileInput");
@@ -58,6 +59,8 @@
 
   const INITIAL_VISIBLE_IDLE = 6;
   let isBusy = false;
+  let activeAbortController = null;
+  let userStopped = false;
   let deepThinkEnabled = false;
   let stagedAttachments = [];
   let activeConversationId = null;
@@ -618,6 +621,30 @@
     scrollToBottom();
   }
 
+  function setBusyState(busy) {
+    isBusy = busy;
+    sendBtn.hidden = busy;
+    sendBtn.disabled = busy;
+    if (stopBtn) {
+      stopBtn.hidden = !busy;
+      stopBtn.disabled = false;
+    }
+  }
+
+  function stopActiveStream() {
+    if (!isBusy) return;
+    userStopped = true;
+    if (stopBtn) stopBtn.disabled = true;
+    if (activeAbortController) {
+      try { activeAbortController.abort(); } catch {}
+    }
+    fetch("/api/chat/stop", { method: "POST" }).catch(() => {});
+  }
+
+  if (stopBtn) {
+    stopBtn.addEventListener("click", stopActiveStream);
+  }
+
   async function sendMessage(rawText) {
     let text = String(rawText || "").trim();
     if ((!text && !stagedAttachments.length) || isBusy) return;
@@ -632,8 +659,9 @@
       renderAttachmentTray();
     }
 
-    isBusy = true;
-    sendBtn.disabled = true;
+    userStopped = false;
+    activeAbortController = new AbortController();
+    setBusyState(true);
     messageInput.value = "";
     autoResizeInput();
 
@@ -651,6 +679,20 @@
     let thoughtBuffer = "";
     let renderScheduled = false;
 
+    const markCancelled = () => {
+      statusLine.style.display = "none";
+      if (!thoughtBox.hidden) {
+        thoughtBox.open = false;
+        thoughtSummary.textContent = "Xem quá trình suy luận (đã dừng)";
+      }
+      if (answerBuffer) {
+        proseEl.innerHTML = renderMarkdown(`${answerBuffer}\n\n*(Đã dừng phản hồi)*`);
+      } else {
+        proseEl.style.color = "var(--ink-secondary)";
+        proseEl.textContent = "Đã dừng phản hồi.";
+      }
+    };
+
     const scheduleProseRender = () => {
       if (renderScheduled) return;
       renderScheduled = true;
@@ -665,6 +707,7 @@
       const res = await fetch("/api/chat/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: activeAbortController.signal,
         body: JSON.stringify({
           message: text,
           conversation_id: activeConversationId,
@@ -726,6 +769,8 @@
             scheduleProseRender();
           } else if (ev.type === "artifacts") {
             renderArtifactsIntoRow(row, ev.files);
+          } else if (ev.type === "cancelled") {
+            markCancelled();
           } else if (ev.type === "done") {
             statusLine.style.display = "none";
             if (!thoughtBox.hidden) {
@@ -743,12 +788,17 @@
         }
       }
     } catch (err) {
-      statusLine.style.display = "none";
-      proseEl.style.color = "var(--status-red)";
-      proseEl.textContent = `Mất kết nối tới LocalAI (${err.message}).`;
+      if (userStopped || err?.name === "AbortError") {
+        markCancelled();
+      } else {
+        statusLine.style.display = "none";
+        proseEl.style.color = "var(--status-red)";
+        proseEl.textContent = `Mất kết nối tới LocalAI (${err.message}).`;
+      }
     } finally {
-      isBusy = false;
-      sendBtn.disabled = false;
+      activeAbortController = null;
+      userStopped = false;
+      setBusyState(false);
       messageInput.focus();
       refreshConversations();
       pollSystemStatus();
@@ -853,19 +903,36 @@
     if (!files.length) return;
     kbUploadBtn.disabled = true;
     kbUploadStatus.textContent = "Đang băm đoạn & nhúng vector tri thức trên CPU...";
+    let failedCount = 0;
+    let lastError = "";
     for (const f of files) {
       try {
-        await fetch("/api/knowledge/upload", {
+        const res = await fetch("/api/knowledge/upload", {
           method: "POST",
           headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(f.name) },
           body: f,
         });
-      } catch {}
+        let data = {};
+        try { data = await res.json(); } catch {}
+        if (!res.ok) {
+          failedCount++;
+          lastError = data.error || `HTTP ${res.status}`;
+        }
+      } catch (err) {
+        failedCount++;
+        lastError = err?.message || "Lỗi kết nối máy chủ";
+      }
     }
     kbFileInput.value = "";
     kbUploadBtn.disabled = false;
-    kbUploadStatus.innerHTML = "Đã học xong vào <code>D:\\LocalAI\\workspace\\knowledge</code>";
-    showToast("Đã nạp tài liệu vào Kho tri thức RAG");
+    if (failedCount > 0) {
+      const msg = `Nạp thất bại (${failedCount}/${files.length}): ${lastError}`;
+      kbUploadStatus.textContent = msg;
+      showToast(msg);
+    } else {
+      kbUploadStatus.innerHTML = "Đã học xong vào <code>D:\\LocalAI\\workspace\\knowledge</code>";
+      showToast("Đã nạp tài liệu vào Kho tri thức RAG");
+    }
     pollSystemStatus();
   });
 

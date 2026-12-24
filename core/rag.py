@@ -33,7 +33,7 @@ CHUNK_SCHEMA_VERSION = "v2-structure"
 # Ngưỡng lọc nhiễu mặc định.
 DEFAULT_MIN_RRF_SCORE = 0.015
 DEFAULT_MIN_BM25_SCORE = 0.65
-DEFAULT_MIN_DENSE_SCORE = 0.72
+DEFAULT_MIN_DENSE_SCORE = 0.78
 DEFAULT_MIN_RERANK_PROB = 0.30
 
 _CODE_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".cs", ".go", ".rs", ".cpp", ".c", ".h"}

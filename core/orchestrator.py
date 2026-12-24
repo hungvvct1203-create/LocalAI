@@ -18,7 +18,7 @@ from core.gatekeeper import (
 )
 from core.guardrails import PermissionGuardrails, UserCancelledError
 from core.handoff import HandoffManager
-from core.llm_client import EventCallback, OllamaClient
+from core.llm_client import EventCallback, OllamaClient, StreamCancelledError
 from core.memory import UserMemoryStore
 from core.rag import LocalKnowledgeRAG
 from core.tools import ToolRegistry
@@ -260,7 +260,7 @@ class MultiAgentOrchestrator:
         on_event: EventCallback | None = None,
         conversation_id: str | None = None,
         raw_display_user: str | None = None,
-        deep_think: bool = False,
+        deep_think: bool | None = None,
     ) -> str:
         # Static Prefix Caching: cố định hoàn toàn system prompt ở đầu để Ollama tái sử dụng KV Cache.
         # Đẩy toàn bộ dữ liệu động (ngày giờ Windows, bộ nhớ người dùng, kết quả RAG) xuống tin nhắn user cuối.
@@ -283,8 +283,8 @@ class MultiAgentOrchestrator:
         messages.append({"role": "user", "content": "\n\n".join(dynamic_parts)})
 
         role_cfg = (
-            with_thinking_override(self.chat_role_cfg, True, model_name=self.llm.model)
-            if deep_think
+            with_thinking_override(self.chat_role_cfg, deep_think, model_name=self.llm.model)
+            if deep_think is not None
             else self.chat_role_cfg
         )
 
@@ -357,13 +357,33 @@ class MultiAgentOrchestrator:
             return True
         return False
 
+    @staticmethod
+    def _build_route_event(mode: str, label: str, decision: GatekeeperDecision) -> dict[str, Any]:
+        ev: dict[str, Any] = {
+            "type": "route",
+            "mode": mode,
+            "label": label,
+            "routed_by": getattr(decision, "routed_by", "unknown"),
+        }
+        score = getattr(decision, "router_score", None)
+        if score is None:
+            score = getattr(decision, "score", None)
+        margin = getattr(decision, "router_margin", None)
+        if margin is None:
+            margin = getattr(decision, "margin", None)
+        if score is not None:
+            ev["router_score"] = score
+        if margin is not None:
+            ev["router_margin"] = margin
+        return ev
+
     def handle_request(
         self,
         user_request: str,
         conversation_context: str = "",
         on_event: EventCallback | None = None,
         conversation_id: str | None = None,
-        deep_think: bool = False,
+        deep_think: bool | None = None,
     ) -> str:
         raw_user_request = user_request
         user_request = normalize_vietnamese_typos(user_request)
@@ -425,7 +445,7 @@ class MultiAgentOrchestrator:
 
             if decision.execution_mode == "chat" and not self.strict_brief:
                 if on_event:
-                    on_event({"type": "route", "mode": "chat", "label": "Trò chuyện trực tiếp"})
+                    on_event(self._build_route_event("chat", "Trò chuyện trực tiếp", decision))
                 return self._run_natural_chat(
                     user_request,
                     turns=turns,
@@ -469,7 +489,7 @@ class MultiAgentOrchestrator:
                 else f"{decision.execution_mode}:{decision.target_crews}"
             )
             if on_event:
-                on_event({"type": "route", "mode": decision.execution_mode, "label": route_label})
+                on_event(self._build_route_event(decision.execution_mode, route_label, decision))
 
             before_files = self._snapshot_sandbox_mtimes()
             try:
@@ -480,6 +500,9 @@ class MultiAgentOrchestrator:
                     deep_think=deep_think,
                     dynamic_context=dynamic_context,
                 )
+            except StreamCancelledError:
+                # Hủy stream do bấm Dừng / ngắt kết nối -> thoát thẳng lên web_ui, không lưu lịch sử rác
+                raise
             except UserCancelledError:
                 answer = "Đã bỏ qua thao tác theo lựa chọn của bạn."
                 if on_event:
@@ -524,7 +547,7 @@ class MultiAgentOrchestrator:
         decision: GatekeeperDecision,
         user_request: str,
         on_event: EventCallback | None = None,
-        deep_think: bool = False,
+        deep_think: bool | None = None,
         dynamic_context: str = "",
     ) -> str:
         if decision.execution_mode == "chat":
@@ -541,8 +564,8 @@ class MultiAgentOrchestrator:
             if on_event:
                 on_event({"type": "status", "text": f"Chuyên gia {agent.role_cfg.name} đang xử lý..."})
             old_cfg = agent.role_cfg
-            if deep_think:
-                agent.role_cfg = with_thinking_override(old_cfg, True, model_name=self.llm.model)
+            if deep_think is not None:
+                agent.role_cfg = with_thinking_override(old_cfg, deep_think, model_name=self.llm.model)
             try:
                 exclude = {"write_handoff_brief"} if agent.role_id == "research" else None
                 out = agent.run(
@@ -553,7 +576,7 @@ class MultiAgentOrchestrator:
                     exclude_tools=exclude,
                 )
             finally:
-                if deep_think:
+                if deep_think is not None:
                     agent.role_cfg = old_cfg
             if self.strict_brief:
                 return f"### [Fast Path — {out.role_id} {out.role_name}]\n{out.content}"
@@ -563,7 +586,7 @@ class MultiAgentOrchestrator:
             if not decision.target_crews:
                 raise ValueError("Chế độ single_crew cần ít nhất 1 mã tổ trong target_crews.")
             crew_id = decision.target_crews[0]
-            saved = self._override_crew_thinking([crew_id], True) if deep_think else []
+            saved = self._override_crew_thinking([crew_id], deep_think) if deep_think is not None else []
             try:
                 return self.crews[crew_id].run(
                     user_request,
@@ -579,7 +602,7 @@ class MultiAgentOrchestrator:
             self.handoff.clear()
             last_res = ""
             total = len(decision.target_crews)
-            saved = self._override_crew_thinking(decision.target_crews, True) if deep_think else []
+            saved = self._override_crew_thinking(decision.target_crews, deep_think) if deep_think is not None else []
             try:
                 for idx, crew_id in enumerate(decision.target_crews):
                     is_intermediate = idx < total - 1

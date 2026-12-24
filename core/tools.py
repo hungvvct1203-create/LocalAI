@@ -382,9 +382,9 @@ class ToolRegistry:
             Path(os.environ.get("PROGRAMDATA", "C:\\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
         ]
         for root in shortcut_roots:
-            if not root.exists():
-                continue
             try:
+                if not root.exists():
+                    continue
                 for p in root.rglob("*"):
                     if p.suffix.lower() in {".lnk", ".url", ".exe"} and _matches(p.stem):
                         _add("Shortcut/App", str(p))
@@ -402,9 +402,9 @@ class ToolRegistry:
             Path("D:\\"),
         ]
         for root in program_roots:
-            if not root.exists():
-                continue
             try:
+                if not root.exists():
+                    continue
                 for sub in root.iterdir():
                     if not sub.is_dir():
                         if sub.suffix.lower() == ".exe" and _matches(sub.stem):
@@ -890,11 +890,11 @@ ROLE_TOOL_MATRIX: dict[str, list[str]] = {
     "1A": ["read_file", "list_dir", "sys_info_readonly", "find_windows_app"],
     "1B": ["find_windows_app", "web_search", "run_yellow_batch"],
     "2A": ["read_file", "list_dir", "web_search", "search_knowledge_base"],
-    "2B": ["read_file", "write_sandbox_file", "git_auto_snapshot", "run_sandbox_python"],
+    "2B": ["read_file", "write_sandbox_file", "run_sandbox_python"],
     "2C": ["read_file", "list_dir", "run_sandbox_pytest"],
     "3A": ["web_search", "convert_doc_to_md", "read_file", "write_sandbox_file"],
     "3B": ["read_file", "list_dir", "run_sandbox_python", "search_knowledge_base"],
     "3C": ["read_file", "write_sandbox_file", "write_handoff_brief", "search_knowledge_base"],
     "4A": ["read_file", "list_dir", "web_search", "convert_doc_to_md"],
-    "4B": ["write_sandbox_file", "build_slides_from_json", "convert_marp_to_slides", "search_knowledge_base"],
+    "4B": ["write_sandbox_file", "build_slides_from_json", "search_knowledge_base"],
 }

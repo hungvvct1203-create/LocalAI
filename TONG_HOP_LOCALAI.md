@@ -181,3 +181,9 @@ Tóm tắt các tệp đã sửa/tạo mới.
 Kết quả pytest (X/X passed).
 
 Bảng so sánh số liệu đo thực tế từ logs/eval_report.md (TTFT trung bình, Total Time trung bình, mức chiếm VRAM thực tế qua nvidia-smi, và tỷ lệ PASS 10/10 tác vụ).
+
+4. CẬP NHẬT MÁY CHỦ WEB ASYNC (v3.5)
+
+- Chuyển `web_ui.py` từ `ThreadingHTTPServer` sang **FastAPI + Uvicorn** (`requirements.txt`: `fastapi>=0.115.0`, `uvicorn>=0.32.0`, `httpx>=0.27.0`), giữ nguyên toàn bộ endpoint GET/POST, NDJSON `/api/chat/stream`, cờ `deep_think`, `ScopedProcessGuard`, `foreground_session()` / Idle Queue và khởi chạy 1 chạm qua `Chay_LocalAI.bat` / `scripts/launch_all.ps1`.
+- Phát hiện client disconnect (`request.is_disconnected()`) và bổ sung nút **Dừng** trên UI (`ui/index.html`, `ui/styles.css`, `ui/app.js` + `POST /api/chat/stop`) để gọi `OllamaClient.request_cancel()` đóng socket stream tới Ollama và hủy chờ duyệt lệnh ngay lập tức (giải phóng GPU tức thì).
+- Bổ sung tùy chọn **Cloud Escalation** tắt mặc định (`core/llm_client.py`): chỉ kích hoạt fallback OpenAI-compatible (không tool) khi đặt `LOCALAI_CLOUD_ESCALATION=1` kèm `LOCALAI_CLOUD_API_KEY` (hoặc `OPENAI_API_KEY`). Không ảnh hưởng luồng 100% local mặc định.

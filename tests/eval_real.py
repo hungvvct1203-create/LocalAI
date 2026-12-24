@@ -32,13 +32,16 @@ class EvalTask:
     category: str
     prompt: str
     expected_keywords: tuple[str, ...] = ()
-    allow_empty_keywords: bool = True
+    allow_empty_keywords: bool = False
 
 
 @dataclass
 class EvalResult:
     task: EvalTask
     route: str
+    routed_by: str
+    router_score: float | None
+    router_margin: float | None
     deep_think: bool
     saw_thinking: bool
     ttft_sec: float | None
@@ -161,6 +164,7 @@ def run_benchmark(
         guardrails=guardrails,
         strict_brief=False,
         persist_history=False,
+        enable_dense_rag=True,
     )
 
     results: list[EvalResult] = []
@@ -168,8 +172,12 @@ def run_benchmark(
     print(f"GPU: {_query_vram_usage()}\n")
 
     for idx, task in enumerate(tasks, start=1):
+        orch._history.clear()
         print(f"[{idx}/{len(tasks)}] {task.task_id} ({task.category}) ...", flush=True)
         route = "unknown"
+        routed_by = "unknown"
+        router_score: float | None = None
+        router_margin: float | None = None
         tool_calls: list[str] = []
         saw_thinking = False
         first_token_at: float | None = None
@@ -178,10 +186,15 @@ def run_benchmark(
         reply = ""
 
         def on_event(ev: dict[str, Any]) -> None:
-            nonlocal route, saw_thinking, first_token_at
+            nonlocal route, routed_by, router_score, router_margin, saw_thinking, first_token_at
             ev_type = ev.get("type")
             if ev_type == "route":
                 route = str(ev.get("label") or ev.get("mode") or "unknown")
+                routed_by = str(ev.get("routed_by") or "unknown")
+                if ev.get("router_score") is not None:
+                    router_score = float(ev["router_score"])
+                if ev.get("router_margin") is not None:
+                    router_margin = float(ev["router_margin"])
             elif ev_type == "tool_start":
                 tool_name = str(ev.get("tool") or "tool")
                 tool_calls.append(tool_name)
@@ -206,6 +219,9 @@ def run_benchmark(
         res = EvalResult(
             task=task,
             route=route,
+            routed_by=routed_by,
+            router_score=router_score,
+            router_margin=router_margin,
             deep_think=deep_think,
             saw_thinking=saw_thinking,
             ttft_sec=ttft_sec,
@@ -217,8 +233,9 @@ def run_benchmark(
         )
         results.append(res)
         ttft_str = f"{ttft_sec:.2f}s" if ttft_sec is not None else "N/A"
+        router_src = _format_router_source(res)
         print(
-            f"    -> {status} | route={route} | think={'ON' if saw_thinking else 'OFF'} "
+            f"    -> {status} | route={route} | router={router_src} | think={'ON' if saw_thinking else 'OFF'} "
             f"| TTFT={ttft_str} | Total={total_sec:.2f}s | tools={len(tool_calls)}",
             flush=True,
         )
@@ -229,6 +246,18 @@ def run_benchmark(
     target.write_text(report_md, encoding="utf-8")
     print(f"\nĐã xuất báo cáo benchmark: {target}")
     return results
+
+
+def _format_router_source(r: EvalResult) -> str:
+    label = r.routed_by or "unknown"
+    if label == "llm":
+        label = "llm_gatekeeper"
+    parts: list[str] = []
+    if r.router_score is not None:
+        parts.append(f"s={r.router_score:.3f}")
+    if r.router_margin is not None:
+        parts.append(f"m={r.router_margin:.3f}")
+    return f"{label} ({', '.join(parts)})" if parts else label
 
 
 def _format_markdown_report(results: list[EvalResult], deep_think: bool) -> str:
@@ -250,15 +279,16 @@ def _format_markdown_report(results: list[EvalResult], deep_think: bool) -> str:
         f"- **TTFT trung bình**: **{avg_ttft:.2f}s**",
         f"- **Total Time trung bình**: **{avg_total:.2f}s**",
         "",
-        "| Task | Category | Route | Thinking | TTFT (s) | Total Time (s) | Tool Calls | Status | Note |",
-        "| :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |",
+        "| Task | Category | Route | Router Source | Thinking | TTFT (s) | Total Time (s) | Tool Calls | Status | Note |",
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |",
     ]
     for r in results:
         ttft_cell = f"{r.ttft_sec:.2f}" if r.ttft_sec is not None else "N/A"
         think_cell = "ON" if r.saw_thinking else "OFF"
+        router_cell = _format_router_source(r)
         tools_cell = f"{len(r.tool_calls)} ({', '.join(r.tool_calls)})" if r.tool_calls else "0"
         lines.append(
-            f"| `{r.task.task_id}` | {r.task.category} | `{r.route}` | {think_cell} | "
+            f"| `{r.task.task_id}` | {r.task.category} | `{r.route}` | `{router_cell}` | {think_cell} | "
             f"{ttft_cell} | {r.total_sec:.2f} | {tools_cell} | **{r.status}** | {r.note} |"
         )
     lines.append("")

@@ -12,10 +12,9 @@ MAX_QA_ROUNDS = 2
 DEV_PROMPT = """Bạn là Dev — Chuyên gia Thiết kế, Lập trình & Sửa lỗi Python trong hộp cát (gộp 2A TechLead + 2B Coder).
 QUY TẮC LÀM VIỆC:
 1. Đọc mã nguồn hiện có bằng `read_file` / `list_dir` (phân trang) và tra cứu tài liệu kỹ thuật bằng `web_search` khi cần.
-2. Trước khi ghi đè mã nguồn có Git, BẮT BUỘC gọi `git_auto_snapshot`.
-3. Viết mã nguồn sạch, rõ ràng, kèm file test pytest (khi phù hợp) vào `workspace/sandbox/` bằng `write_sandbox_file`.
-4. Tự chạy kiểm thử sơ bộ bằng `run_sandbox_python` trước khi kết luận.
-5. Khi nhận traceback lỗi từ pytest, phân tích nguyên nhân gốc rễ, sửa dứt điểm mã nguồn và không lặp lại cách làm đã thất bại."""
+2. Viết mã nguồn sạch, rõ ràng, kèm file test pytest (khi phù hợp) vào `workspace/sandbox/` bằng `write_sandbox_file` (hệ thống tự chụp Git Auto-Snapshot ở tầng code khi ghi đè).
+3. Tự chạy kiểm thử sơ bộ bằng `run_sandbox_python` trước khi kết luận.
+4. Khi nhận traceback lỗi từ pytest, phân tích nguyên nhân gốc rễ, sửa dứt điểm mã nguồn và không lặp lại cách làm đã thất bại."""
 
 
 class DevAgent(RoleAgent):

@@ -970,3 +970,300 @@ def test_idle_queue_defers_reflection_until_foreground_done(tmp_path: Path) -> N
     assert client.wait_idle_queue(timeout=3.0) is True
     assert events_order == ["foreground_done", "reflection_called"]
     assert any("ngắn gọn" in l for l in store.list_lessons())
+
+
+def test_fastapi_endpoints_stream_deep_think_and_stop(guardrails: PermissionGuardrails) -> None:
+    from fastapi.testclient import TestClient
+    from core.conversations import ConversationStore
+    from core.memory import UserMemoryStore
+    from core.rag import LocalKnowledgeRAG
+    from web_ui import LocalAIWebApp, create_app
+
+    web_app = LocalAIWebApp()
+    web_app.guardrails = guardrails
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    mock_llm.request_cancel = MagicMock()
+    mock_llm.cancellable_session = OllamaClient().cancellable_session
+
+    captured_deep_think: list[bool] = []
+    mock_orch = MagicMock()
+    mock_orch.llm = mock_llm
+    mock_orch.conversations = ConversationStore(guardrails.project_root)
+    mock_orch.memory = UserMemoryStore(guardrails.project_root)
+    mock_orch.rag = LocalKnowledgeRAG(guardrails.project_root, enable_dense=False, enable_rerank=False)
+    mock_orch.get_history.return_value = []
+
+    def fake_handle(msg, on_event=None, conversation_id=None, deep_think=False):
+        captured_deep_think.append(bool(deep_think))
+        if on_event:
+            on_event({"type": "thinking_delta", "text": "suy nghĩ..."})
+            on_event({"type": "token_delta", "text": "Phản hồi FastAPI"})
+        return "Phản hồi FastAPI"
+
+    mock_orch.handle_request.side_effect = fake_handle
+    web_app.orchestrator = mock_orch
+
+    client = TestClient(create_app(web_app))
+
+    # 1. Static UI & health/status
+    assert client.get("/").status_code == 200
+    assert client.get("/styles.css").status_code == 200
+    assert client.get("/app.js").status_code == 200
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    hdata = health.json()
+    assert "model" in hdata and "cloud_escalation" in hdata
+    assert hdata["cloud_escalation"]["active"] is False
+
+    # 2. Conversations, memory, knowledge, upload & sandbox traversal guard
+    assert client.get("/api/conversations").status_code == 200
+    new_conv = client.post("/api/conversations/action", json={"action": "new"})
+    assert new_conv.status_code == 200 and new_conv.json()["conversation"]["id"]
+    mem_res = client.post("/api/memory", json={"action": "add", "kind": "lesson", "text": "Giữ gọn"})
+    assert mem_res.status_code == 200 and "Giữ gọn" in mem_res.json()["lessons"]
+    assert client.get("/api/memory").status_code == 200
+    assert client.get("/api/knowledge").status_code == 200
+
+    up = client.post("/api/upload", content=b"a,b\n1,2\n", headers={"X-Filename": "sample.csv"})
+    assert up.status_code == 200 and up.json()["uploaded"]["name"] == "sample.csv"
+    assert client.get("/api/sandbox/sample.csv").status_code == 200
+    assert client.get("/api/sandbox/..%2F..%2Fsecret.txt").status_code == 403
+
+    # 3. Streaming NDJSON + cờ deep_think
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        json={"message": "Xin chào FastAPI", "deep_think": True},
+    ) as resp:
+        assert resp.status_code == 200
+        assert "application/x-ndjson" in resp.headers["content-type"]
+        events = [json.loads(ln) for ln in resp.iter_lines() if ln.strip()]
+    types = [e["type"] for e in events]
+    assert "thinking_delta" in types and "token_delta" in types and "done" in types
+    assert captured_deep_think == [True]
+
+    # 4. Endpoint hủy stream (/api/chat/stop) khi rảnh phải trả stopped=False và không gọi request_cancel
+    stop_res = client.post("/api/chat/stop")
+    assert stop_res.status_code == 200
+    assert stop_res.json()["stopped"] is False
+    assert mock_llm.request_cancel.called is False
+
+
+def test_ollama_stream_cancel_and_approval_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+    from core.llm_client import StreamCancelledError
+    from web_ui import WebApprovalBridge
+
+    client = OllamaClient()
+    closed = {"flag": False}
+    started = threading.Event()
+
+    class FakeStreamResponse:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_lines(self, decode_unicode=False):
+            yield json.dumps({"message": {"content": "chunk1"}}).encode("utf-8")
+            started.set()
+            for _ in range(50):
+                if closed["flag"]:
+                    return
+                time.sleep(0.01)
+
+        def close(self):
+            closed["flag"] = True
+
+    monkeypatch.setattr("core.llm_client.requests.post", lambda *a, **kw: FakeStreamResponse())
+
+    outcome: list[str] = []
+
+    def runner() -> None:
+        try:
+            with client.cancellable_session():
+                client.chat_stream(
+                    messages=[{"role": "user", "content": "hi"}],
+                    role_cfg=get_role_config("chat", "qwen3:14b"),
+                )
+            outcome.append("finished")
+        except StreamCancelledError:
+            outcome.append("cancelled")
+
+    t = threading.Thread(target=runner)
+    t.start()
+    assert started.wait(timeout=2.0)
+    client.request_cancel()
+    t.join(timeout=2.0)
+    assert closed["flag"] is True
+    assert outcome == ["cancelled"]
+
+    # Hủy approval đang chờ phải mở khóa thread ngay với kết quả False
+    bridge = WebApprovalBridge()
+    app_out: list[bool] = []
+    ta = threading.Thread(target=lambda: app_out.append(bridge.request_user_approval("echo test")))
+    ta.start()
+    for _ in range(30):
+        if bridge.get_state()["pending_approval"]:
+            break
+        time.sleep(0.01)
+    assert bridge.cancel_pending() is True
+    ta.join(timeout=2.0)
+    assert app_out == [False]
+
+
+def test_cloud_escalation_disabled_by_default_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests as req_mod
+    from core.llm_client import get_cloud_escalation_status
+
+    monkeypatch.delenv("LOCALAI_CLOUD_ESCALATION", raising=False)
+    monkeypatch.delenv("LOCALAI_CLOUD_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert get_cloud_escalation_status()["active"] is False
+
+    # Có API key nhưng chưa bật cờ LOCALAI_CLOUD_ESCALATION -> vẫn 100% local (không active)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-secret")
+    st = get_cloud_escalation_status()
+    assert st["enabled"] is False and st["configured"] is True and st["active"] is False
+    assert "sk-test-secret" not in json.dumps(st)
+
+    # Bật cờ nhưng không có API key -> không active
+    monkeypatch.setenv("LOCALAI_CLOUD_ESCALATION", "1")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert get_cloud_escalation_status()["active"] is False
+
+    # Cả cờ + API key đều có -> chỉ fallback khi Ollama gặp lỗi kết nối/5xx
+    monkeypatch.setenv("LOCALAI_CLOUD_API_KEY", "sk-test-key")
+    assert get_cloud_escalation_status()["active"] is True
+
+    calls: list[str] = []
+
+    class FakeCloudResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": "Trả lời từ Cloud fallback"}}]}
+
+    def fake_post(url, **kwargs):
+        calls.append(url)
+        if "127.0.0.1:11434" in url:
+            raise req_mod.ConnectionError("Ollama down")
+        return FakeCloudResp()
+
+    monkeypatch.setattr("core.llm_client.requests.post", fake_post)
+    client = OllamaClient()
+    res = client.chat(
+        messages=[{"role": "user", "content": "hi"}],
+        role_cfg=get_role_config("chat", "qwen3:14b"),
+    )
+    assert res["provider"] == "cloud"
+    assert res["message"]["content"] == "Trả lời từ Cloud fallback"
+    assert len(calls) == 2 and calls[1].endswith("/chat/completions")
+
+
+def test_stream_cancel_in_single_crew_does_not_persist_history(guardrails: PermissionGuardrails) -> None:
+    from core.llm_client import StreamCancelledError
+
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    single_crew_decision = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="single_crew",
+        target_crews=[2],
+        action_brief="Viết script trong hộp cát",
+    ).model_dump_json()
+    mock_llm.chat.return_value = {"message": {"content": single_crew_decision}}
+    mock_llm.run_agent_loop.side_effect = StreamCancelledError("Đã dừng phản hồi theo yêu cầu người dùng.")
+
+    orch = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=True, enable_dense_rag=False)
+    orch._schedule_auto_title = MagicMock()  # type: ignore[method-assign]
+
+    with pytest.raises(StreamCancelledError):
+        orch.handle_request("Viết script tính Fibonacci giúp mình")
+
+    assert orch.get_history() == []
+    assert orch._schedule_auto_title.called is False
+
+
+def test_cancel_active_chat_session_scoped_and_idle_false(guardrails: PermissionGuardrails) -> None:
+    import threading
+    from web_ui import LocalAIWebApp
+
+    web_app = LocalAIWebApp()
+    web_app.guardrails = guardrails
+
+    # 1. Khi rảnh (không có stream & không có approval) -> trả False
+    assert web_app.cancel_active_chat() is False
+
+    # 2. Khi phiên mới đang chạy, target_ev của phiên cũ không được hủy nhầm phiên mới
+    old_ev = threading.Event()
+    new_ev = threading.Event()
+    web_app._register_cancel_event(new_ev)
+    assert web_app.cancel_active_chat(target_ev=old_ev) is False
+    assert new_ev.is_set() is False
+
+    # 3. Khi đúng phiên hiện tại -> hủy thành công và trả True
+    assert web_app.cancel_active_chat(target_ev=new_ev) is True
+    assert new_ev.is_set() is True
+    web_app._clear_cancel_event(new_ev)
+
+
+def test_deep_think_false_overrides_dev_agent_thinking(guardrails: PermissionGuardrails) -> None:
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    seen_thinking: list[bool] = []
+
+    def spy_loop(system_prompt, user_prompt, role_cfg, **kwargs):
+        seen_thinking.append(role_cfg.thinking)
+        return "Đã viết xong."
+
+    mock_llm.run_agent_loop.side_effect = spy_loop
+    orch = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=False, enable_dense_rag=False)
+    decision = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="direct",
+        direct_agent_id="dev",
+        action_brief="Viết hàm mẫu",
+    )
+
+    # deep_think=False phải tắt thinking của DevAgent
+    orch.execute_decision(decision, "Viết hàm add", deep_think=False)
+    # deep_think=None giữ mặc định theo vai trò (DevAgent mặc định thinking=True)
+    orch.execute_decision(decision, "Viết hàm add", deep_think=None)
+    assert seen_thinking == [False, True]
+
+
+def test_mask_old_tool_observations_keeps_head_tail_and_errors() -> None:
+    from core.llm_client import mask_old_tool_observations
+
+    long_output = "\n".join(
+        [
+            "START_MARKER: Beginning of pytest execution logs",
+            *[f"filler verbose line {i} " + ("x" * 20) for i in range(30)],
+            "AssertionError: expected 42 but got 0",
+            "END_MARKER: FAILED tests/test_demo.py EXIT=1",
+        ]
+    )
+    raw_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "run"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "run_sandbox_pytest", "arguments": {}}}]},
+        {"role": "tool", "name": "run_sandbox_pytest", "content": long_output},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_file", "arguments": {}}}]},
+        {"role": "tool", "name": "read_file", "content": "fresh output"},
+    ]
+    masked = mask_old_tool_observations(raw_msgs, keep_recent_steps=1, preview_chars=200)
+    old_obs = masked[3]["content"]
+    assert "START_MARKER" in old_obs
+    assert "AssertionError: expected 42 but got 0" in old_obs
+    assert "END_MARKER: FAILED tests/test_demo.py EXIT=1" in old_obs
+    assert masked[5]["content"] == "fresh output"
