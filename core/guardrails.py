@@ -1,0 +1,502 @@
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Callable
+
+from config.settings import PROJECT_ROOT, load_guardrails_policy
+
+
+class RiskLevel(str, Enum):
+    GREEN = "GREEN"    # Tự động chạy sau khi duyệt Lớp 1
+    YELLOW = "YELLOW"  # Dừng lần 2 chờ xác nhận OK (hỗ trợ Batch Approval)
+    RED = "RED"        # Cấm cứng trong mã nguồn Python
+
+
+class UserCancelledError(PermissionError):
+    """Ngoại lệ khi người dùng chủ động bấm Bỏ qua / Hủy lệnh Mức Vàng (dừng ngay không lặp LLM)."""
+
+
+@dataclass
+class CommandResult:
+    command: str
+    returncode: int
+    stdout_truncated: str
+    stderr_truncated: str
+    full_log_path: Path
+    risk_level: RiskLevel
+
+
+class PermissionGuardrails:
+    """Lớp 3 — Bộ Khóa An Toàn bằng mã nguồn Python (không phụ thuộc prompt LLM).
+
+    Cài đặt đầy đủ:
+    1. Path Traversal Guard (`Path.resolve().is_relative_to()`) + khóa đọc trong `workspace/`
+    2. Phân loại 3 mức Xanh / Vàng / Đỏ + phát hiện script gọi API ngoài (Telegram/Sheets)
+    3. Tước biến môi trường nhạy cảm (Env Strip) khi chạy sandbox/pytest
+    4. Auto Snapshot Git tự động ở tầng code trước khi ghi đè tệp trong dự án có Git
+    5. Hard Truncation cho output Terminal (60-80 dòng cuối + dòng lỗi) và File Reader phân trang / tìm theo từ khóa
+    6. Batch Approval cho chuỗi lệnh Mức Vàng (ngắt ngay khi có mã lỗi != 0)
+    """
+
+    def __init__(
+        self,
+        project_root: Path | None = None,
+        policy: dict | None = None,
+        approval_callback: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.project_root = (project_root or PROJECT_ROOT).resolve()
+        self.policy = policy or load_guardrails_policy()
+        self.approval_callback = approval_callback or self._default_cli_approval
+
+        paths_cfg = self.policy["paths"]
+        self.workspace_root = (
+            self.project_root / paths_cfg.get("workspace_root", "workspace")
+        ).resolve()
+        self.sandbox_root = (self.project_root / paths_cfg["sandbox_root"]).resolve()
+        self.handoff_root = (self.project_root / paths_cfg["handoff_root"]).resolve()
+        self.templates_root = (self.project_root / paths_cfg["templates_root"]).resolve()
+        self.logs_root = (self.project_root / paths_cfg["logs_root"]).resolve()
+
+        for directory in (
+            self.workspace_root,
+            self.sandbox_root,
+            self.handoff_root,
+            self.templates_root,
+            self.logs_root,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        trunc = self.policy["truncation"]
+        self.terminal_max_tail_lines: int = int(trunc.get("terminal_max_tail_lines", 70))
+        self.terminal_error_keywords: list[str] = list(trunc.get("terminal_error_keywords", []))
+        self.file_reader_default_lines: int = int(trunc.get("file_reader_default_lines", 150))
+        self.file_reader_max_lines: int = int(trunc.get("file_reader_max_lines", 200))
+
+        self._red_patterns = [
+            re.compile(p) for p in self.policy["red_level"]["blocked_command_patterns"]
+        ]
+        self._red_path_prefixes = [
+            p.lower() for p in self.policy["red_level"]["blocked_path_prefixes"]
+        ]
+        self._sensitive_filenames = {
+            name.lower() for name in self.policy["red_level"].get("sensitive_filenames", [])
+        }
+        self._green_allowlist = [
+            cmd.lower().strip() for cmd in self.policy["green_level"]["command_allowlist"]
+        ]
+        self._strip_env_patterns = [
+            pat.upper() for pat in self.policy["green_level"]["strip_env_patterns"]
+        ]
+        self._external_api_indicators = [
+            ind.lower()
+            for ind in self.policy.get("yellow_level", {}).get("external_api_indicators", [])
+        ]
+
+    # ------------------------------------------------------------------
+    # 1. Path Traversal Guard
+    # ------------------------------------------------------------------
+    def assert_in_sandbox(self, target_path: str | Path) -> Path:
+        candidate = Path(target_path)
+        if not candidate.is_absolute():
+            # Chấp nhận cả "foo.py" lẫn "workspace/sandbox/foo.py"
+            parts = candidate.parts
+            if len(parts) >= 2 and parts[0].lower() == "workspace" and parts[1].lower() == "sandbox":
+                candidate = self.project_root / candidate
+            else:
+                candidate = self.sandbox_root / candidate
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(self.sandbox_root):
+            raise PermissionError(f"Bị chặn: Đường dẫn nằm ngoài sandbox ({resolved})")
+        return resolved
+
+    def assert_in_handoff(self, target_path: str | Path) -> Path:
+        candidate = Path(target_path)
+        if not candidate.is_absolute():
+            parts = candidate.parts
+            if len(parts) >= 2 and parts[0].lower() == "workspace" and parts[1].lower() == "handoff":
+                candidate = self.project_root / candidate
+            else:
+                candidate = self.handoff_root / candidate
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(self.handoff_root):
+            raise PermissionError(f"Bị chặn: Đường dẫn nằm ngoài handoff ({resolved})")
+        return resolved
+
+    def assert_readable_path(self, target_path: str | Path) -> Path:
+        """Chỉ cho phép agent đọc bên trong `workspace/` (sandbox, handoff, templates).
+        Chặn cứng thư mục hệ thống Mức Đỏ, tệp cấu hình nhạy cảm (.env, ollama.env) và mọi đường dẫn ngoài workspace/.
+        """
+        candidate = Path(target_path)
+        if not candidate.is_absolute():
+            if candidate.parts and candidate.parts[0].lower() == "workspace":
+                candidate = self.project_root / candidate
+            elif (self.sandbox_root / candidate).exists():
+                candidate = self.sandbox_root / candidate
+            else:
+                candidate = self.project_root / candidate
+        resolved = candidate.resolve()
+        lowered = str(resolved).lower()
+
+        for blocked in self._red_path_prefixes:
+            if lowered.startswith(blocked):
+                raise PermissionError(f"Mức Đỏ — Cấm đọc thư mục hệ thống: {resolved}")
+
+        if resolved.name.lower() in self._sensitive_filenames:
+            raise PermissionError(f"Mức Đỏ — Cấm đọc tệp cấu hình nhạy cảm: {resolved.name}")
+
+        if not resolved.is_relative_to(self.workspace_root):
+            raise PermissionError(f"Bị chặn: Chỉ được phép đọc dữ liệu trong workspace/ ({resolved})")
+        return resolved
+
+    # ------------------------------------------------------------------
+    # 2. Phân loại lệnh Mức Xanh / Vàng / Đỏ & Phát hiện API ngoài
+    # ------------------------------------------------------------------
+    def classify_command(self, command: str) -> RiskLevel:
+        cmd = command.strip()
+        if not cmd:
+            raise ValueError("Lệnh rỗng không hợp lệ.")
+
+        for pattern in self._red_patterns:
+            if pattern.search(cmd):
+                return RiskLevel.RED
+
+        has_shell_metachars = any(tok in cmd for tok in ("&&", "||", ";", "|", ">", "<", "`", "$("))
+        lowered = cmd.lower()
+        if not has_shell_metachars:
+            for allowed in self._green_allowlist:
+                if lowered == allowed or lowered.startswith(allowed + " "):
+                    return RiskLevel.GREEN
+
+        return RiskLevel.YELLOW
+
+    def detect_external_api_calls(self, code_text: str) -> list[str]:
+        """Phát hiện script Python có gọi API ghi ra ngoài (Telegram, Google Sheets, SMTP, Webhook...)."""
+        lowered = code_text.lower()
+        return [ind for ind in self._external_api_indicators if ind in lowered]
+
+    # ------------------------------------------------------------------
+    # 3. Tước biến môi trường nhạy cảm (Env Strip)
+    # ------------------------------------------------------------------
+    def build_sanitized_env(self, base_env: dict[str, str] | None = None) -> dict[str, str]:
+        """Tước toàn bộ biến môi trường chứa token/API key thật khi chạy pytest/sandbox Mức Xanh."""
+        source = dict(os.environ if base_env is None else base_env)
+        sanitized: dict[str, str] = {}
+        for key, value in source.items():
+            upper_key = key.upper()
+            if any(pat in upper_key for pat in self._strip_env_patterns):
+                continue
+            sanitized[key] = value
+        return sanitized
+
+    # ------------------------------------------------------------------
+    # 4. Hard Truncation (Terminal + File Reader phân trang / từ khóa)
+    # ------------------------------------------------------------------
+    def truncate_terminal_output(self, text: str) -> str:
+        """Giữ tối đa 60-80 dòng cuối kèm mọi dòng chứa Error/Exception/Traceback."""
+        if not text:
+            return ""
+        lines = text.splitlines()
+        max_lines = self.terminal_max_tail_lines
+        if len(lines) <= max_lines:
+            return text
+
+        tail_start = len(lines) - max_lines
+        error_lines: list[str] = []
+        for idx, line in enumerate(lines[:tail_start], start=1):
+            if any(kw in line for kw in self.terminal_error_keywords):
+                error_lines.append(f"[L{idx}] {line}")
+
+        omitted = tail_start - len(error_lines)
+        header = [f"... [Đã cắt cụt {omitted} dòng trung gian; xem log đầy đủ trong logs/] ..."]
+        if error_lines:
+            header.append("--- Các dòng lỗi trích xuất từ phần đầu ---")
+            header.extend(error_lines[:30])
+            header.append(f"--- {max_lines} dòng cuối ---")
+        return "\n".join(header + lines[tail_start:])
+
+    def read_file_paginated(
+        self,
+        target_path: str | Path,
+        start_line: int = 1,
+        end_line: int | None = None,
+        keyword: str | None = None,
+    ) -> str:
+        """Đọc file có phân trang bắt buộc (mặc định 150 dòng, tối đa 200 dòng/lần) hoặc lọc theo từ khóa."""
+        resolved = self.assert_readable_path(target_path)
+        if not resolved.exists() or not resolved.is_file():
+            raise FileNotFoundError(f"Không tìm thấy tệp: {resolved}")
+
+        with resolved.open("r", encoding="utf-8", errors="replace") as f:
+            all_lines = f.readlines()
+
+        total = len(all_lines)
+
+        if keyword and keyword.strip():
+            kw = keyword.strip().lower()
+            matches: list[str] = []
+            for idx, line in enumerate(all_lines, start=1):
+                if kw in line.lower():
+                    matches.append(f"{idx}: {line.rstrip()}")
+                    if len(matches) >= self.file_reader_default_lines:
+                        break
+            if not matches:
+                return f"Không tìm thấy từ khóa '{keyword}' trong {resolved.name} (tổng {total} dòng)."
+            footer = f"\n[Tìm thấy {len(matches)} dòng khớp '{keyword}' / tổng {total} dòng | File: {resolved.name}]"
+            return "\n".join(matches) + footer
+
+        start = max(1, int(start_line))
+        if end_line is None:
+            end = start + self.file_reader_default_lines - 1
+        else:
+            end = min(int(end_line), start + self.file_reader_max_lines - 1)
+        if end < start:
+            end = start
+
+        slice_lines = all_lines[start - 1 : end]
+        numbered = [f"{i}: {line.rstrip()}" for i, line in enumerate(slice_lines, start=start)]
+        footer = f"\n[Hiển thị dòng {start}-{min(end, total)} / tổng {total} dòng | File: {resolved.name}]"
+        return "\n".join(numbered) + footer
+
+    # ------------------------------------------------------------------
+    # 5. Auto Snapshot Git + Ghi file Sandbox an toàn ở tầng Code
+    # ------------------------------------------------------------------
+    def auto_git_snapshot(self, repo_dir: Path | None = None, label: str = "auto-snapshot") -> str:
+        """Tự động chạy `git stash push -u -m "auto-snapshot"` nếu thư mục nằm trong Git repo."""
+        target = (repo_dir or self.sandbox_root).resolve()
+        if not target.is_relative_to(self.sandbox_root):
+            raise PermissionError(f"Git snapshot chỉ được phép trong sandbox: {target}")
+
+        check = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+        )
+        if check.returncode != 0:
+            return "Bỏ qua snapshot: thư mục chưa khởi tạo Git."
+
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+        )
+        if not status.stdout.strip():
+            return "Git sạch (không có thay đổi chưa commit cần stash)."
+
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        # Tạo stash commit nhưng giữ nguyên working tree bằng `git stash create` + `git stash store`
+        # hoặc `git stash push -u` rồi `git stash apply` để không làm mất file agent vừa tạo trước đó!
+        res = subprocess.run(
+            ["git", "stash", "push", "-u", "-m", f"{label}-{ts}"],
+            cwd=str(target),
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            subprocess.run(
+                ["git", "stash", "apply", "--quiet"],
+                cwd=str(target),
+                capture_output=True,
+                text=True,
+            )
+            msg = res.stdout.strip() or f"Đã lưu bản chụp Git {label}-{ts} (có thể hoàn tác qua git stash)"
+            self._audit_log("git_snapshot", {"cwd": str(target), "message": msg})
+            return msg
+        return f"Cảnh báo snapshot: {res.stderr.strip()}"
+
+    def write_sandbox_file_guarded(self, relative_path: str | Path, content: str) -> tuple[Path, str | None]:
+        """Ghi file vào sandbox/; nếu ghi đè file đã tồn tại trong Git repo thì TỰ ĐỘNG chụp Git snapshot ở tầng code."""
+        target = self.assert_in_sandbox(relative_path)
+        snapshot_note: str | None = None
+        if target.exists() and target.is_file():
+            snapshot_note = self.auto_git_snapshot(target.parent, label=f"auto-snapshot-before-{target.name}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target, snapshot_note
+
+    # ------------------------------------------------------------------
+    # 6. Thực thi lệnh có kiểm duyệt (Mức Xanh / Mức Vàng / Batch Approval)
+    # ------------------------------------------------------------------
+    def run_sandbox_command(
+        self,
+        command: str,
+        cwd: Path | None = None,
+        timeout_sec: int = 120,
+    ) -> CommandResult:
+        """Chạy lệnh Mức Xanh với cwd bị khóa chặt trong sandbox/ và tước toàn bộ API key thật."""
+        risk = self.classify_command(command)
+        if risk == RiskLevel.RED:
+            self._audit_log("blocked_red", {"command": command})
+            raise PermissionError(f"MỨC ĐỎ — Lệnh bị cấm cứng trong mã nguồn: {command}")
+
+        target_cwd = self.assert_in_sandbox(cwd) if cwd else self.sandbox_root
+        if risk == RiskLevel.YELLOW:
+            approved = self.request_approval([command], context="Lệnh đơn Mức Vàng")
+            if not approved:
+                raise UserCancelledError(f"Người dùng từ chối duyệt lệnh Mức Vàng: {command}")
+
+        env = self.build_sanitized_env()
+        return self._execute_and_log(command, cwd=target_cwd, env=env, risk=risk, timeout_sec=timeout_sec)
+
+    def run_sandbox_python_script(
+        self,
+        script_path: str | Path,
+        python_executable: str,
+        timeout_sec: int = 120,
+    ) -> CommandResult:
+        """Chạy script .py trong sandbox/:
+        - Mặc định Mức Xanh: tước sạch biến môi trường nhạy cảm (API key/token).
+        - Nếu mã nguồn có gọi API ngoài (Telegram, Google Sheets, SMTP, Webhook...):
+          nâng lên Mức Vàng, bắt buộc người dùng duyệt OK lần 2 mới cho phép chạy!
+        - Toàn bộ output đều được lưu vào logs/ và áp dụng Hard Truncation.
+        """
+        resolved = self.assert_in_sandbox(script_path)
+        if resolved.suffix.lower() != ".py":
+            raise PermissionError("Chỉ cho phép chạy tệp .py trong sandbox/.")
+        if not resolved.exists():
+            raise FileNotFoundError(f"Không tìm thấy script: {resolved}")
+
+        code_text = resolved.read_text(encoding="utf-8", errors="replace")
+        ext_hits = self.detect_external_api_calls(code_text)
+
+        if ext_hits:
+            approved = self.request_approval(
+                [f"python \"{resolved.name}\"  [Phát hiện kết nối ngoài: {', '.join(ext_hits)}]"],
+                context="Script Python gọi API ngoài (Telegram / Google Sheets / Webhook - Mức Vàng)",
+            )
+            if not approved:
+                raise UserCancelledError(f"Người dùng từ chối chạy script có kết nối ngoài: {resolved.name}")
+            env = dict(os.environ)
+            risk = RiskLevel.YELLOW
+        else:
+            env = self.build_sanitized_env()
+            risk = RiskLevel.GREEN
+
+        return self._execute_and_log(
+            [python_executable, str(resolved)],
+            cwd=self.sandbox_root,
+            env=env,
+            risk=risk,
+            timeout_sec=timeout_sec,
+            use_shell=False,
+        )
+
+    def run_yellow_batch(
+        self,
+        commands: list[str],
+        cwd: Path | None = None,
+        timeout_sec: int = 180,
+    ) -> list[CommandResult]:
+        """Duyệt theo lô (Batch Approval) cho chuỗi lệnh Mức Vàng (Tổ 1 SysExecutor).
+        Tự động ngắt chuỗi ngay lập tức nếu bất kỳ lệnh nào trả mã lỗi != 0.
+        """
+        if not commands:
+            return []
+
+        for cmd in commands:
+            if self.classify_command(cmd) == RiskLevel.RED:
+                self._audit_log("blocked_red_batch", {"command": cmd})
+                raise PermissionError(f"MỨC ĐỎ — Cấm cứng lệnh trong lô: {cmd}")
+
+        approved = self.request_approval(commands, context="Duyệt theo lô (Batch Approval - Mức Vàng)")
+        if not approved:
+            raise UserCancelledError("Người dùng đã hủy lô lệnh Mức Vàng.")
+
+        target_cwd = (cwd or self.sandbox_root).resolve()
+        results: list[CommandResult] = []
+        for cmd in commands:
+            res = self._execute_and_log(
+                cmd,
+                cwd=target_cwd,
+                env=dict(os.environ),
+                risk=RiskLevel.YELLOW,
+                timeout_sec=timeout_sec,
+            )
+            results.append(res)
+            if res.returncode != 0:
+                self._audit_log(
+                    "batch_aborted_on_error",
+                    {"failed_command": cmd, "returncode": res.returncode},
+                )
+                break
+        return results
+
+    def request_approval(self, commands: list[str], context: str = "") -> bool:
+        if len(commands) == 1:
+            prompt = f"\n⚡ Sắp chạy trên máy: {commands[0]}"
+        else:
+            joined = "\n".join(f"   {idx}. {cmd}" for idx, cmd in enumerate(commands, start=1))
+            prompt = f"\n⚡ Sắp thực thi {len(commands)} lệnh ({context}):\n{joined}"
+        approved = self.approval_callback(prompt)
+        self._audit_log(
+            "yellow_approval",
+            {"context": context, "commands": commands, "approved": approved},
+        )
+        return approved
+
+    @staticmethod
+    def _default_cli_approval(prompt: str) -> bool:
+        print(prompt)
+        answer = input("   Nhấn Enter (hoặc y/ok) để chạy, gõ n để hủy: ").strip().lower()
+        return answer in {"", "y", "yes", "ok", "oke", "okay", "dong y", "đồng ý", "1", "chay", "chạy"}
+
+    def _execute_and_log(
+        self,
+        command: str | list[str],
+        cwd: Path,
+        env: dict[str, str],
+        risk: RiskLevel,
+        timeout_sec: int,
+        use_shell: bool = True,
+    ) -> CommandResult:
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        log_file = self.logs_root / f"cmd_{ts}.log"
+        cmd_display = command if isinstance(command, str) else " ".join(command)
+
+        proc = subprocess.run(
+            command,
+            shell=use_shell,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+
+        full_content = (
+            f"TIMESTAMP: {ts}\n"
+            f"RISK: {risk.value}\n"
+            f"CWD: {cwd}\n"
+            f"COMMAND: {cmd_display}\n"
+            f"RETURNCODE: {proc.returncode}\n"
+            f"--- STDOUT ---\n{proc.stdout}\n"
+            f"--- STDERR ---\n{proc.stderr}\n"
+        )
+        log_file.write_text(full_content, encoding="utf-8")
+
+        return CommandResult(
+            command=cmd_display,
+            returncode=proc.returncode,
+            stdout_truncated=self.truncate_terminal_output(proc.stdout),
+            stderr_truncated=self.truncate_terminal_output(proc.stderr),
+            full_log_path=log_file,
+            risk_level=risk,
+        )
+
+    def _audit_log(self, event: str, payload: dict) -> None:
+        audit_file = self.logs_root / "guardrails_audit.jsonl"
+        entry = {
+            "timestamp": datetime.datetime.now().isoformat(),
+            "event": event,
+            "payload": payload,
+        }
+        with audit_file.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")

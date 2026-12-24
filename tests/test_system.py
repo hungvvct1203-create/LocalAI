@@ -1,0 +1,972 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from config.settings import get_role_config, verify_ollama_env
+from core.gatekeeper import GatekeeperAgent, GatekeeperDecision
+from core.guardrails import PermissionGuardrails, RiskLevel
+from core.handoff import MAX_BRIEF_WORDS, HandoffManager
+from core.llm_client import OllamaClient
+from core.orchestrator import MultiAgentOrchestrator
+from core.tools import MAX_TOOLS_PER_AGENT, ROLE_TOOL_MATRIX, ToolRegistry
+from crews.crew2_dev import DevCrew, MAX_QA_ROUNDS
+
+
+@pytest.fixture()
+def guardrails(tmp_path: Path) -> PermissionGuardrails:
+    return PermissionGuardrails(project_root=tmp_path, approval_callback=lambda _: True)
+
+
+def test_ollama_env_4_required_vars() -> None:
+    status = verify_ollama_env()
+    assert len(status) == 4
+    for key, (_, ok) in status.items():
+        assert ok, f"Biến {key} chưa khớp cấu hình chống tràn 16GB VRAM"
+
+
+def test_role_inference_matrix_qwen3_vs_qwen25() -> None:
+    gk = get_role_config("gatekeeper", model_name="qwen3:14b")
+    assert gk.thinking is False and gk.temperature == 0.2
+    assert gk.top_p == 0.80 and gk.top_k == 20 and gk.presence_penalty == 1.0
+
+    chat = get_role_config("chat", model_name="qwen3:14b")
+    assert chat.thinking is False and chat.temperature == 0.7
+    assert chat.top_p == 0.80 and chat.top_k == 20 and chat.presence_penalty == 1.5
+
+    for rid in ("sysadmin", "research", "study", "1A", "3A", "4A"):
+        cfg = get_role_config(rid, model_name="qwen3:14b")
+        assert cfg.thinking is False and cfg.temperature == 0.7
+
+    dev = get_role_config("dev", model_name="qwen3:14b")
+    assert dev.thinking is True and dev.temperature == 0.6
+    assert dev.top_p == 0.95 and dev.top_k == 20 and dev.presence_penalty == 1.5
+
+    dev_25 = get_role_config("dev", model_name="qwen2.5:14b")
+    assert dev_25.thinking is False and dev_25.temperature <= 0.2
+
+
+def test_path_traversal_and_sensitive_read_blocked(guardrails: PermissionGuardrails) -> None:
+    safe = guardrails.assert_in_sandbox("subdir/test.py")
+    assert safe.is_relative_to(guardrails.sandbox_root)
+
+    with pytest.raises(PermissionError):
+        guardrails.assert_in_sandbox("../../escape.txt")
+
+    with pytest.raises(PermissionError):
+        guardrails.assert_in_sandbox("C:/Windows/System32/cmd.exe")
+
+    # Không cho phép agent đọc trộm config/ollama.env hoặc logs/ ngoài workspace/
+    cfg_dir = guardrails.project_root / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    secret_env = cfg_dir / "ollama.env"
+    secret_env.write_text("SECRET=1", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        guardrails.assert_readable_path("config/ollama.env")
+
+
+def test_command_classification_green_yellow_red(guardrails: PermissionGuardrails) -> None:
+    assert guardrails.classify_command("pytest -q") == RiskLevel.GREEN
+    assert guardrails.classify_command("git status") == RiskLevel.GREEN
+    assert guardrails.classify_command("winget install Git.Git") == RiskLevel.YELLOW
+    assert guardrails.classify_command("pytest && whoami") == RiskLevel.YELLOW
+    assert guardrails.classify_command("reg delete HKLM\\Software\\Test") == RiskLevel.RED
+    assert guardrails.classify_command("netsh advfirewall set allprofiles state off") == RiskLevel.RED
+    assert guardrails.classify_command("rd /s /q C:\\Users\\Public") == RiskLevel.RED
+    assert guardrails.classify_command("Remove-Item D:\\OtherFolder -Force -Recurse") == RiskLevel.RED
+
+
+def test_env_stripping_removes_secrets(guardrails: PermissionGuardrails) -> None:
+    fake_env = {
+        "PATH": "C:\\Windows",
+        "TELEGRAM_BOT_TOKEN": "123456:secret",
+        "GOOGLE_API_KEY": "AIzaSySecret",
+        "MY_APP_MODE": "test",
+    }
+    clean = guardrails.build_sanitized_env(fake_env)
+    assert "PATH" in clean
+    assert "MY_APP_MODE" in clean
+    assert "TELEGRAM_BOT_TOKEN" not in clean
+    assert "GOOGLE_API_KEY" not in clean
+
+
+def test_hard_truncation_keeps_errors_and_tail(guardrails: PermissionGuardrails) -> None:
+    lines = [f"normal line {i}" for i in range(1, 201)]
+    lines[10] = "ValueError: something broke at line 11"
+    truncated = guardrails.truncate_terminal_output("\n".join(lines))
+    assert "ValueError: something broke at line 11" in truncated
+    assert "normal line 200" in truncated
+    assert len(truncated.splitlines()) < 110
+
+
+def test_paginated_and_keyword_file_reader(guardrails: PermissionGuardrails) -> None:
+    sample = guardrails.sandbox_root / "big.txt"
+    rows = [f"row {i}" for i in range(1, 501)]
+    rows[349] = "## Chương 5: Phân tích doanh thu quý 4"
+    sample.write_text("\n".join(rows), encoding="utf-8")
+
+    out = guardrails.read_file_paginated(sample, start_line=1, end_line=400)
+    assert "Hiển thị dòng 1-200 / tổng 500 dòng" in out
+
+    kw_out = guardrails.read_file_paginated(sample, keyword="Chương 5")
+    assert "350: ## Chương 5: Phân tích doanh thu quý 4" in kw_out
+
+
+def test_code_level_auto_git_snapshot_on_overwrite(guardrails: PermissionGuardrails) -> None:
+    repo = guardrails.sandbox_root / "my_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "dev@local.ai"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "LocalAI"], cwd=str(repo), check=True)
+
+    app_py = repo / "app.py"
+    app_py.write_text("print('v1')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    # Tạo thay đổi chưa commit rồi ghi đè qua Guardrails -> phải tự động tạo git stash mà không phụ thuộc LLM
+    app_py.write_text("print('v1-dirty')\n", encoding="utf-8")
+    _, snap_note = guardrails.write_sandbox_file_guarded("my_repo/app.py", "print('v2')\n")
+    assert snap_note is not None
+    stash_list = subprocess.run(
+        ["git", "stash", "list"], cwd=str(repo), check=True, capture_output=True, text=True
+    ).stdout
+    assert "auto-snapshot-before-app.py" in stash_list
+    assert app_py.read_text(encoding="utf-8") == "print('v2')\n"
+
+
+def test_external_api_python_script_requires_yellow_approval(tmp_path: Path) -> None:
+    approvals: list[str] = []
+    gr_deny = PermissionGuardrails(
+        project_root=tmp_path,
+        approval_callback=lambda prompt: (approvals.append(prompt) or False),
+    )
+    bot_py = gr_deny.sandbox_root / "send_tg.py"
+    bot_py.write_text(
+        "url = 'https://api.telegram.org/botTOKEN/sendMessage'\nprint('dry')\n",
+        encoding="utf-8",
+    )
+    hm = HandoffManager(gr_deny)
+    reg = ToolRegistry(gr_deny, hm)
+
+    with pytest.raises(PermissionError):
+        reg.tool_run_sandbox_python("send_tg.py")
+    assert len(approvals) == 1
+    assert "api.telegram.org" in approvals[0]
+
+
+def test_duplicate_tool_call_blocked_in_agent_loop() -> None:
+    client = OllamaClient()
+    call_idx = {"n": 0}
+    handler_runs = {"count": 0}
+
+    def fake_chat(messages, role_cfg, json_schema=None, tools=None):
+        call_idx["n"] += 1
+        if call_idx["n"] in (1, 2):
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"function": {"name": "read_file", "arguments": {"path": "missing.txt"}}}
+                    ],
+                }
+            }
+        # Ở vòng 3, kiểm tra rằng vòng 2 đã nhận cảnh báo BỊ CHẶN LẶP LỆNH
+        assert any("BỊ CHẶN LẶP LỆNH" in str(m.get("content", "")) for m in messages)
+        return {"message": {"role": "assistant", "content": "Đã dừng lặp và báo lỗi rõ ràng."}}
+
+    def handler_read(**kwargs):
+        handler_runs["count"] += 1
+        raise FileNotFoundError("Không tìm thấy missing.txt")
+
+    client.chat = fake_chat  # type: ignore[method-assign]
+    out = client.run_agent_loop(
+        system_prompt="sys",
+        user_prompt="user",
+        role_cfg=get_role_config("2B", "qwen3:14b"),
+        tool_schemas=[{"type": "function", "function": {"name": "read_file"}}],
+        tool_handlers={"read_file": handler_read},
+    )
+    assert handler_runs["count"] == 1  # Chỉ chạy thật đúng 1 lần, lần lặp y hệt bị chặn ở tầng Python!
+    assert "Đã dừng lặp" in out
+
+
+def test_yellow_batch_aborts_immediately_on_nonzero_exit(guardrails: PermissionGuardrails) -> None:
+    results = guardrails.run_yellow_batch(
+        [
+            "python -c \"print('step1')\"",
+            "python -c \"import sys; sys.exit(1)\"",
+            "python -c \"print('should_not_run')\"",
+        ]
+    )
+    assert len(results) == 2
+    assert results[0].returncode == 0
+    assert results[1].returncode == 1
+
+
+def test_gatekeeper_schema_and_action_brief() -> None:
+    decision = GatekeeperDecision(
+        is_clear=True,
+        clarifying_questions=["Q1", "Q2", "Q3", "Q4_should_drop"],
+        execution_mode="chain",
+        target_crews=[3, 2],
+        action_brief="Cào dữ liệu giá vàng rồi viết bot gửi Telegram.",
+        planned_actions=["Cào web lưu sandbox", "Viết script bot trong sandbox"],
+    )
+    assert len(decision.clarifying_questions) == 3
+    brief = GatekeeperAgent.render_action_brief(decision)
+    assert "1. Tôi hiểu bạn muốn:" in brief
+    assert "2. Chế độ & Tổ xử lý: Chuỗi nối tiếp (chain): Tổ 3 -> Tổ 2" in brief
+    assert "4. Xác nhận: [Y] Đồng ý chạy / [N] Hủy / [Gõ thêm để sửa ý]" in brief
+
+
+def test_handoff_brief_word_limit(guardrails: PermissionGuardrails) -> None:
+    hm = HandoffManager(guardrails)
+    too_long = "word " * (MAX_BRIEF_WORDS + 50)
+    with pytest.raises(ValueError):
+        hm.write_brief(too_long, strict=True)
+
+    hm.write_brief("Tóm tắt ngắn gọn cấu trúc dữ liệu.", strict=True)
+    hm.write_raw_file("data.csv", "a,b\n1,2\n")
+    ctx = hm.format_prompt_context()
+    assert "Tóm tắt ngắn gọn" in ctx
+    assert "data.csv" in ctx
+    assert "1,2" not in ctx
+
+
+def test_role_tool_limits_and_crew4_no_terminal(guardrails: PermissionGuardrails) -> None:
+    hm = HandoffManager(guardrails)
+    reg = ToolRegistry(guardrails, hm)
+    for role_id, names in ROLE_TOOL_MATRIX.items():
+        assert len(names) <= MAX_TOOLS_PER_AGENT, f"Vai trò {role_id} vượt quá 4 tool"
+        schemas, handlers = reg.get_tools_for_role(role_id)
+        assert len(schemas) == len(handlers) == len(names)
+
+    for forbidden in ("run_yellow_batch", "run_sandbox_python", "run_sandbox_pytest"):
+        assert forbidden not in ROLE_TOOL_MATRIX["4A"]
+        assert forbidden not in ROLE_TOOL_MATRIX["4B"]
+
+
+def test_build_slides_from_json_creates_pptx(guardrails: PermissionGuardrails) -> None:
+    hm = HandoffManager(guardrails)
+    reg = ToolRegistry(guardrails, hm)
+    slide_spec = {
+        "title": "Báo cáo thử nghiệm",
+        "subtitle": "Multi-Agent Local v1.2",
+        "slides": [
+            {"title": "Tổng quan", "bullets": ["Ý 1", "Ý 2"], "notes": "Ghi chú người trình bày"},
+        ],
+    }
+    json_file = guardrails.sandbox_root / "deck.json"
+    json_file.write_text(json.dumps(slide_spec, ensure_ascii=False), encoding="utf-8")
+
+    msg = reg.tool_build_slides_from_json("deck.json", output_name="demo.pptx")
+    assert "thành công" in msg
+    assert (guardrails.sandbox_root / "demo.pptx").exists()
+
+
+def test_dev_crew_qa_loop_capped_at_2_rounds(guardrails: PermissionGuardrails) -> None:
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    tools = ToolRegistry(guardrails, HandoffManager(guardrails))
+
+    # Trường hợp 1: pytest chạy trực tiếp bằng Python PASS ngay -> 0 vòng gọi LLM sửa lỗi
+    dev_calls_pass = {"n": 0}
+
+    def fake_loop_pass(system_prompt: str, user_prompt: str, role_cfg, **kwargs) -> str:
+        assert role_cfg.role_id == "dev"
+        dev_calls_pass["n"] += 1
+        return "Đã viết script và test pass."
+
+    mock_llm.run_agent_loop.side_effect = fake_loop_pass
+    crew_pass = DevCrew(mock_llm, tools)
+    crew_pass._run_pytest_direct = lambda target=".": (0, "1 passed in 0.05s")  # type: ignore[method-assign]
+    out_pass = crew_pass.run("Viết script mẫu")
+    assert dev_calls_pass["n"] == 1
+    assert "QA_STATUS: PASS" in out_pass
+
+    # Trường hợp 2: pytest liên tục FAIL -> chỉ gọi LLM sửa tối đa MAX_QA_ROUNDS = 2 vòng
+    dev_calls_fail = {"n": 0}
+    pytest_runs = {"n": 0}
+
+    def fake_loop_fail(system_prompt: str, user_prompt: str, role_cfg, **kwargs) -> str:
+        assert role_cfg.role_id == "dev"
+        dev_calls_fail["n"] += 1
+        return f"Code lần {dev_calls_fail['n']}"
+
+    def fake_pytest_fail(target: str = ".") -> tuple[int, str]:
+        pytest_runs["n"] += 1
+        return 1, "FAILED test_sample.py::test_add - AssertionError"
+
+    mock_llm.run_agent_loop.side_effect = fake_loop_fail
+    crew_fail = DevCrew(mock_llm, tools)
+    crew_fail._run_pytest_direct = fake_pytest_fail  # type: ignore[method-assign]
+    out_fail = crew_fail.run("Viết script mẫu")
+    assert dev_calls_fail["n"] == 1 + MAX_QA_ROUNDS
+    assert pytest_runs["n"] == 1 + MAX_QA_ROUNDS
+    assert "QA_STATUS: FAIL" in out_fail
+
+
+def test_orchestrator_fast_path_and_cancel(guardrails: PermissionGuardrails) -> None:
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    decision_json = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="direct",
+        direct_agent_id="dev",
+        action_brief="Giải thích ngắn gọn hàm Python.",
+        planned_actions=["Không ghi tệp"],
+    ).model_dump_json()
+
+    mock_llm.chat.return_value = {"message": {"content": decision_json}}
+    mock_llm.run_agent_loop.return_value = "Hàm này tính tổng hai số."
+
+    orch_cancel = MultiAgentOrchestrator(mock_llm, guardrails, confirm_callback=lambda _: "N")
+    assert "Đã hủy" in orch_cancel.handle_request("Giải thích hàm sum")
+
+    orch_ok = MultiAgentOrchestrator(mock_llm, guardrails, confirm_callback=lambda _: "Y")
+    out = orch_ok.handle_request("Giải thích hàm sum")
+    assert "Fast Path — dev Dev" in out
+    assert "Hàm này tính tổng hai số." in out
+
+
+def test_natural_chat_and_multi_turn_memory_without_form(guardrails: PermissionGuardrails) -> None:
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    chat_decision = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="chat",
+        action_brief="Trò chuyện tự nhiên",
+    ).model_dump_json()
+
+    # Lượt 1: Gatekeeper chọn "chat" -> Assistant trả lời trực tiếp không qua form xác nhận
+    mock_llm.chat.side_effect = [
+        {"message": {"content": chat_decision}},
+        {"message": {"content": "Chào Hưng! Mình sẵn sàng hỗ trợ bạn."}},
+        {"message": {"content": chat_decision}},
+        {"message": {"content": "Bạn vừa chào mình ở lượt trước!"}},
+    ]
+
+    orch = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=True, enable_dense_rag=False)
+    r1 = orch.handle_request("Chào bạn, mình là Hưng")
+    assert r1 == "Chào Hưng! Mình sẵn sàng hỗ trợ bạn."
+    assert "1. Tôi hiểu bạn muốn" not in r1
+
+    r2 = orch.handle_request("Mình vừa nói gì nhỉ?")
+    assert r2 == "Bạn vừa chào mình ở lượt trước!"
+    assert len(orch._history) == 2
+
+    # Kiểm tra khôi phục lịch sử hội thoại bền vững từ logs/chat_history.jsonl sau khi mở lại app
+    orch_reloaded = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=True, enable_dense_rag=False)
+    assert len(orch_reloaded.get_history()) == 2
+    orch_reloaded.clear_history()
+    orch_after_clear = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=True, enable_dense_rag=False)
+    assert len(orch_after_clear.get_history()) == 0
+
+
+def test_web_approval_bridge_unblocks_thread() -> None:
+    import threading
+    import time
+    from web_ui import WebApprovalBridge
+
+    bridge = WebApprovalBridge()
+    outcome: list[bool] = []
+
+    def worker() -> None:
+        res = bridge.request_user_approval("⚡ Sắp chạy trên máy: start \"\" msedge \"https://www.youtube.com\"")
+        outcome.append(res)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    for _ in range(30):
+        st = bridge.get_state()
+        if st["pending_approval"]:
+            break
+        time.sleep(0.02)
+
+    pending = bridge.get_state()["pending_approval"]
+    assert pending is not None
+    assert 'msedge "https://www.youtube.com"' in pending["commands"][0]
+    assert bridge.resolve(pending["id"], True) is True
+    t.join(timeout=2)
+    assert outcome == [True]
+
+
+def test_windows_job_object_kills_attached_child_on_close() -> None:
+    import ctypes
+    from ctypes import wintypes
+    import sys
+    import time
+    from core.process_lifecycle import ScopedProcessGuard
+
+    if sys.platform != "win32":
+        pytest.skip("Chỉ kiểm thử Win32 Job Object trên Windows")
+
+    guard = ScopedProcessGuard()
+    guard._create_kill_on_close_job()
+    assert guard._job_handle is not None
+
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    try:
+        assert guard.attach_pid_to_job(child.pid) is True
+        assert child.poll() is None
+
+        # Đóng handle của Job Object (mô phỏng cửa sổ CMD/Python bị tắt đột ngột)
+        ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(guard._job_handle))
+        guard._job_handle = None
+
+        for _ in range(20):
+            if child.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert child.poll() is not None, "Tiến trình ngầm phải bị Kernel tự tắt ngay khi Job đóng!"
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_find_windows_app_discovers_real_executables(guardrails: PermissionGuardrails) -> None:
+    hm = HandoffManager(guardrails)
+    reg = ToolRegistry(guardrails, hm)
+    out = reg.tool_find_windows_app("notepad")
+    assert "notepad" in out.lower()
+
+
+def test_user_memory_store_auto_capture_and_manage(tmp_path: Path) -> None:
+    from core.memory import UserMemoryStore
+
+    store = UserMemoryStore(tmp_path)
+    store.auto_capture_from_message("Chào bạn, mình tên là Vũ Hưng. Hãy nhớ mình thích code gọn sạch.")
+    notes = store.list_notes()
+    assert any("Vũ Hưng" in n for n in notes)
+    assert any("code gọn sạch" in n for n in notes)
+
+    store.remove_note(0)
+    assert len(store.list_notes()) == len(notes) - 1
+
+
+def test_user_cancelled_error_aborts_immediately_without_llm_retry(tmp_path: Path) -> None:
+    gr_cancel = PermissionGuardrails(project_root=tmp_path, approval_callback=lambda _: False)
+    hm = HandoffManager(gr_cancel)
+    reg = ToolRegistry(gr_cancel, hm)
+
+    client = OllamaClient()
+    llm_calls = {"n": 0}
+
+    def fake_chat(messages, role_cfg, json_schema=None, tools=None):
+        llm_calls["n"] += 1
+        return {
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "run_yellow_batch", "arguments": {"commands": ["start notepad"]}}}
+                ],
+            }
+        }
+
+    client.chat = fake_chat  # type: ignore[method-assign]
+    schemas, handlers = reg.get_tools_for_role("1B")
+    from core.guardrails import UserCancelledError
+
+    with pytest.raises(UserCancelledError):
+        client.run_agent_loop(
+            system_prompt="sys",
+            user_prompt="Mở notepad",
+            role_cfg=get_role_config("1B", "qwen3:14b"),
+            tool_schemas=schemas,
+            tool_handlers=handlers,
+        )
+    # Dừng ngay ở lượt gọi đầu tiên khi bấm Bỏ qua, không tốn thêm lượt LLM nào!
+    assert llm_calls["n"] == 1
+
+
+def test_streaming_events_and_safe_file_upload(guardrails: PermissionGuardrails) -> None:
+    from web_ui import LocalAIWebApp
+
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    chat_decision = GatekeeperDecision(is_clear=True, execution_mode="chat").model_dump_json()
+    mock_llm.chat.return_value = {"message": {"content": chat_decision}}
+    mock_llm.chat_stream.side_effect = lambda messages, role_cfg, tools=None, on_event=None, emit_tokens=True: (
+        on_event({"type": "thinking_delta", "text": "suy nghĩ..."}) if on_event else None,
+        on_event({"type": "token_delta", "text": "Xin chào trực tiếp!"}) if on_event else None,
+        {"message": {"role": "assistant", "content": "Xin chào trực tiếp!"}},
+    )[-1]
+
+    events: list[dict] = []
+    orch = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=False)
+    reply = orch.handle_request("Xin chào", on_event=events.append)
+    assert reply == "Xin chào trực tiếp!"
+    event_types = [e["type"] for e in events]
+    assert "thinking_delta" in event_types
+    assert "token_delta" in event_types
+
+    # Kiểm tra upload tệp có tên chứa ../ vẫn bị khóa gọn trong sandbox
+    web_app = LocalAIWebApp()
+    web_app.guardrails = guardrails
+    saved = web_app.save_uploaded_file("../../bao_cao_quy.csv", b"col1,col2\n10,20\n")
+    assert saved["name"] == "bao_cao_quy.csv"
+    assert (guardrails.sandbox_root / "bao_cao_quy.csv").exists()
+
+
+def test_youtube_url_id_parser_variants() -> None:
+    assert ToolRegistry._extract_youtube_video_id("https://youtu.be/f7WSWWTPdbo?si=lKz7g8rXktuQwVPf") == "f7WSWWTPdbo"
+    assert ToolRegistry._extract_youtube_video_id("https://www.youtube.com/watch?v=f7WSWWTPdbo&t=30s") == "f7WSWWTPdbo"
+    assert ToolRegistry._extract_youtube_video_id("https://youtube.com/shorts/f7WSWWTPdbo") == "f7WSWWTPdbo"
+    assert ToolRegistry._extract_youtube_video_id("https://example.com/article") is None
+
+
+def test_telex_typo_and_url_routing_guard() -> None:
+    from core.gatekeeper import normalize_vietnamese_typos
+
+    raw = "https://youtu.be/RvK6KYGBivg?si=QW7E-1Xfz2CVnwvW to,s tắt video mày giúp tôi"
+    fixed = normalize_vietnamese_typos(raw)
+    assert "tóm tắt video này" in fixed
+
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    # Giả sử LLM vẫn phân loại nhầm sang sysadmin (hoặc 1B cũ) khi có URL, tầng Python của Gatekeeper phải tự sửa về research
+    wrong_decision = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="direct",
+        direct_agent_id="1B",
+        action_brief="Tắt video",
+    ).model_dump_json()
+    mock_llm.chat.return_value = {"message": {"content": wrong_decision}}
+    gk = GatekeeperAgent(mock_llm)
+    d = gk.analyze(raw)
+    assert d.execution_mode == "direct"
+    assert d.direct_agent_id == "research"
+
+
+def test_autonomous_lesson_learning_and_reflection(tmp_path: Path) -> None:
+    from core.memory import UserMemoryStore
+
+    store = UserMemoryStore(tmp_path)
+    learned = store.auto_capture_from_message(
+        "Lần sau khi tóm tắt video YouTube hãy luôn ghi kèm mốc thời gian [MM:SS] nhé."
+    )
+    assert len(learned) >= 1
+    assert len(store.list_lessons()) == 1
+    prompt_blk = store.format_prompt_block()
+    assert "BÀI HỌC & QUY TẮC ĐÃ HỌC" in prompt_blk
+    assert "[MM:SS]" in prompt_blk
+    assert store.should_trigger_reflection("Sai rồi, dài quá, trả lời ngắn gọn thôi!") is True
+
+
+def test_local_rag_ingest_and_query_zero_vram(tmp_path: Path) -> None:
+    from core.rag import LocalKnowledgeRAG
+
+    rag = LocalKnowledgeRAG(tmp_path, enable_dense=False)
+    sample_doc = (
+        "Quy định đồ án tốt nghiệp ngành Kỹ thuật phần mềm FPT:\n\n"
+        "Sinh viên bắt buộc nộp báo cáo kiến trúc hệ thống trước tuần thứ 6 và đạt tối thiểu 80% độ phủ kiểm thử tự động."
+    ).encode("utf-8")
+    info = rag.ingest_bytes("quy_dinh_do_an.md", sample_doc)
+    assert info["chunk_count"] >= 1
+
+    hits = rag.query("độ phủ kiểm thử đồ án tốt nghiệp tuần thứ mấy")
+    assert len(hits) >= 1
+    assert hits[0].doc_name == "quy_dinh_do_an.md"
+    assert "80%" in hits[0].content
+
+
+def test_conversation_store_pin_fork_split_archive(tmp_path: Path) -> None:
+    from core.conversations import ConversationStore
+
+    cs = ConversationStore(tmp_path)
+    c1 = cs.get_conversation()
+    cs.append_turn(c1["id"], "Thiết kế kiến trúc hệ thống Multi-Agent", "Đã có bản thiết kế lớp 1-3.")
+    cs.append_turn(c1["id"], "Viết thêm module RAG cục bộ", "Đã tích hợp SQLite + ONNX.")
+
+    # Rename & Pin & Mark Unread
+    renamed = cs.rename(c1["id"], "Thiết Kế Hệ Thống Multi-Agent")
+    assert renamed and renamed["title"] == "Thiết Kế Hệ Thống Multi-Agent"
+    pinned = cs.toggle_pin(c1["id"])
+    assert pinned and pinned["pinned"] is True
+    unread = cs.toggle_unread(c1["id"])
+    assert unread and unread["unread"] is True
+
+    # Fork giữ nguyên bản gốc 4 messages
+    forked = cs.fork(c1["id"])
+    assert forked is not None
+    assert forked["id"] != c1["id"]
+    assert len(forked["messages"]) == 4
+    assert len(cs.get_conversation(c1["id"])["messages"]) == 4
+
+    # Split tách lượt cuối của c1 sang hội thoại mới (c1 còn 2 messages, bản tách có 2 messages)
+    splitted = cs.split(c1["id"])
+    assert splitted is not None
+    assert len(splitted["messages"]) == 2
+    assert len(cs.get_conversation(c1["id"])["messages"]) == 2
+
+    # Export Markdown & Archive
+    md = cs.export_markdown(forked["id"])
+    assert "Thiết Kế Hệ Thống Multi-Agent" in md
+    arch = cs.toggle_archive(forked["id"])
+    assert arch and arch["archived"] is True
+
+
+def test_rag_structure_chunking_headings_tables_and_code() -> None:
+    from core.rag import _chunk_text
+
+    # 1. Markdown heading + bảng biểu phải giữ nguyên header bảng và gắn tên tệp/mục
+    md_doc = (
+        "# Kiến trúc RAG\n\n"
+        "Hệ thống sử dụng tìm kiếm lai BM25 và vector đa ngôn ngữ.\n\n"
+        "## Bảng so sánh model\n\n"
+        "| Model | Token | RAM |\n"
+        "| --- | --- | --- |\n"
+        "| MiniLM-L12 | 128 | 220MB |\n"
+        "| multilingual-e5-small | 512 | 470MB |\n"
+        "| bge-reranker-v2-m3-int8 | 512 | 570MB |\n"
+    )
+    chunks = _chunk_text(md_doc, target_words=280, doc_name="kien_truc.md")
+    assert len(chunks) >= 1
+    assert any("[Tài liệu: kien_truc.md | Mục:" in c for c in chunks)
+    table_chunks = [c for c in chunks if "| Model | Token | RAM |" in c]
+    assert len(table_chunks) == 1
+    assert "| multilingual-e5-small | 512 | 470MB |" in table_chunks[0]
+    assert "| bge-reranker-v2-m3-int8 | 512 | 570MB |" in table_chunks[0]
+
+    # 2. Mã nguồn Python: tách theo ranh giới class / def và giữ nguyên hàm
+    py_doc = (
+        "import os\n\n"
+        "def compute_score(a: float, b: float) -> float:\n"
+        "    return a * 0.6 + b * 0.4\n\n"
+        "class Retriever:\n"
+        "    def search(self, query: str) -> list[str]:\n"
+        "        return [query]\n"
+    )
+    code_chunks = _chunk_text(py_doc, target_words=15, doc_name="retriever.py", is_code=True)
+    assert len(code_chunks) >= 2
+    assert any("def compute_score" in c and "return a * 0.6 + b * 0.4" in c for c in code_chunks)
+    assert any("class Retriever" in c and "def search" in c for c in code_chunks)
+    assert all("[Tài liệu: retriever.py | Mục:" in c for c in code_chunks)
+
+
+def test_rag_score_threshold_and_rerank_filtering(tmp_path: Path) -> None:
+    from core.rag import LocalKnowledgeRAG
+
+    rag = LocalKnowledgeRAG(tmp_path, enable_dense=False, enable_rerank=False)
+    rag.ingest_bytes(
+        "bao_cao_q4.md",
+        "# Doanh thu quý 4\n\nDoanh thu sản phẩm AI đạt 12,5 tỷ đồng, tăng 34% so với cùng kỳ.".encode("utf-8"),
+    )
+
+    # Truy vấn không liên quan -> bị lọc ngưỡng loại bỏ hoàn toàn
+    noise_hits = rag.query("công thức nấu phở bò Hà Nội truyền thống")
+    assert noise_hits == []
+
+    # Truy vấn sát nghĩa -> vẫn trả về đúng đoạn tài liệu
+    good_hits = rag.query("doanh thu sản phẩm AI quý 4 tăng bao nhiêu")
+    assert len(good_hits) == 1
+    assert good_hits[0].doc_name == "bao_cao_q4.md"
+
+    # Kiểm tra reranker lọc bỏ đoạn có xác suất thấp
+    class FakeReranker:
+        def rerank(self, query: str, documents: list[str]):
+            return [-5.0 for _ in documents]  # sigmoid(-5) ~ 0.0067 < 0.30
+
+    rag.enable_rerank = True
+    rag._reranker = FakeReranker()
+    assert rag.query("doanh thu sản phẩm AI quý 4") == []
+
+
+def test_rag_e5_prefixes_and_auto_rebuild_on_model_change(tmp_path: Path) -> None:
+    import sqlite3
+    import numpy as np
+    from core.rag import EMBED_PASSAGE_PREFIX, EMBED_QUERY_PREFIX, LocalKnowledgeRAG
+
+    captured_inputs: list[list[str]] = []
+
+    class FakeEmbedder:
+        def embed(self, texts: list[str]):
+            captured_inputs.append(list(texts))
+            return [np.ones(4, dtype=np.float32) for _ in texts]
+
+    rag = LocalKnowledgeRAG(
+        tmp_path,
+        enable_dense=True,
+        enable_rerank=False,
+        embed_model_name="intfloat/multilingual-e5-small",
+    )
+    rag._embedder = FakeEmbedder()
+
+    rag.ingest_bytes("ghi_chu.md", "# Ghi chú\n\nKiến trúc RAG đa ngôn ngữ dùng E5.".encode("utf-8"))
+    assert captured_inputs[0][0].startswith(EMBED_PASSAGE_PREFIX)
+
+    rag.query("RAG đa ngôn ngữ", top_k=2)
+    assert captured_inputs[1][0].startswith(EMBED_QUERY_PREFIX)
+
+    # Giả lập index cũ được tạo bởi model MiniLM 128-token trước đây -> mở lại phải tự rebuild sạch sẽ
+    with sqlite3.connect(str(rag.db_path)) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO index_meta(key, value) VALUES (?, ?)",
+            ("embed_model", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"),
+        )
+
+    rag_reloaded = LocalKnowledgeRAG(
+        tmp_path,
+        enable_dense=False,
+        enable_rerank=False,
+        embed_model_name="intfloat/multilingual-e5-small",
+    )
+    assert rag_reloaded.rebuilt_on_init is True
+    assert rag_reloaded.get_index_meta()["embed_model"] == "intfloat/multilingual-e5-small"
+    assert len(rag_reloaded.list_documents()) == 1
+
+
+def test_orchestrator_skips_rag_for_casual_chat_and_windows_cmds(guardrails: PermissionGuardrails) -> None:
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    chat_decision = GatekeeperDecision(is_clear=True, execution_mode="chat").model_dump_json()
+    win_decision = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="direct",
+        direct_agent_id="1B",
+        action_brief="Mở Notepad",
+    ).model_dump_json()
+
+    orch = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=False, enable_dense_rag=False)
+    orch.rag.ingest_bytes(
+        "quy_dinh.md",
+        "# Quy định dự án\n\nMọi PR bắt buộc có unit test đạt 80% coverage.".encode("utf-8"),
+    )
+
+    rag_calls: list[str] = []
+    orig_format = orch.rag.format_rag_context
+
+    def spy_format(query_text: str, top_k: int = 3) -> str:
+        rag_calls.append(query_text)
+        return orig_format(query_text, top_k=top_k)
+
+    orch.rag.format_rag_context = spy_format  # type: ignore[method-assign]
+
+    # 1. Chat xã giao ngắn -> KHÔNG gọi RAG
+    mock_llm.chat.side_effect = [
+        {"message": {"content": chat_decision}},
+        {"message": {"content": "Chào bạn!"}},
+    ]
+    orch.handle_request("Chào bạn")
+    assert rag_calls == []
+
+    # 2. Lệnh Windows (Tổ 1B) -> KHÔNG gọi RAG
+    mock_llm.chat.side_effect = [{"message": {"content": win_decision}}]
+    mock_llm.run_agent_loop.return_value = "Đã mở Notepad."
+    orch.handle_request("Mở notepad giúp tôi")
+    assert rag_calls == []
+
+    # 3. Câu hỏi cần kho tri thức -> CÓ gọi RAG
+    mock_llm.chat.side_effect = [
+        {"message": {"content": chat_decision}},
+        {"message": {"content": "Theo quy_dinh.md, PR cần đạt 80% coverage."}},
+    ]
+    orch.handle_request("Theo tài liệu quy định dự án, PR cần coverage bao nhiêu?")
+    assert len(rag_calls) == 1
+
+
+def test_tool_search_knowledge_base_respects_limit(guardrails: PermissionGuardrails) -> None:
+    from core.rag import LocalKnowledgeRAG
+
+    rag = LocalKnowledgeRAG(guardrails.project_root, enable_dense=False, enable_rerank=False)
+    rag.ingest_bytes("tai_lieu.md", "# Hướng dẫn\n\nMã dự án nội bộ là LOCAL-AI-V3.".encode("utf-8"))
+    reg = ToolRegistry(guardrails, HandoffManager(guardrails), rag=rag)
+    out = reg.tool_search_knowledge_base("mã dự án nội bộ")
+    assert "tai_lieu.md" in out
+    assert "LOCAL-AI-V3" in out
+
+
+def test_four_streamlined_agents_and_no_terminal_for_study(guardrails: PermissionGuardrails) -> None:
+    from crews.crew1_sysadmin import SysAdminCrew
+    from crews.crew3_research import ResearchDataCrew
+    from crews.crew4_study import StudyContentCrew
+
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    tools = ToolRegistry(guardrails, HandoffManager(guardrails))
+
+    c1 = SysAdminCrew(mock_llm, tools)
+    c2 = DevCrew(mock_llm, tools)
+    c3 = ResearchDataCrew(mock_llm, tools)
+    c4 = StudyContentCrew(mock_llm, tools)
+
+    assert "find_windows_app" in c1.agent.tool_handlers and "run_yellow_batch" in c1.agent.tool_handlers
+    assert "write_sandbox_file" in c2.agent.tool_handlers and "run_sandbox_python" in c2.agent.tool_handlers
+    assert "web_search" in c3.agent.tool_handlers and "convert_doc_to_md" in c3.agent.tool_handlers
+    assert "build_slides_from_json" in c4.agent.tool_handlers
+
+    # StudyAgent tuyệt đối không có quyền Terminal
+    for forbidden in ("run_yellow_batch", "run_sandbox_python", "run_sandbox_pytest"):
+        assert forbidden not in c4.agent.tool_handlers
+
+    # ResearchDataCrew chỉ cấp write_handoff_brief khi is_chain_step=True
+    captured_tools: list[list[str]] = []
+
+    def spy_loop(system_prompt, user_prompt, role_cfg, tool_schemas=None, **kwargs):
+        captured_tools.append([s["function"]["name"] for s in (tool_schemas or [])])
+        return "Báo cáo xong."
+
+    mock_llm.run_agent_loop.side_effect = spy_loop
+    c3.run("Tóm tắt tin tức", is_chain_step=False)
+    c3.run("Cào dữ liệu bước 1", is_chain_step=True)
+    assert "write_handoff_brief" not in captured_tools[0]
+    assert "write_handoff_brief" in captured_tools[1]
+
+
+def test_semantic_router_fast_path_and_llm_fallback() -> None:
+    import numpy as np
+
+    # Tạo FakeEmbedder 5 chiều trực giao cho 5 nhóm (chat, sysadmin, dev, research, study)
+    route_vectors = {
+        "chat": np.array([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        "sysadmin": np.array([0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        "dev": np.array([0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        "research": np.array([0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+        "study": np.array([0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+    }
+
+    class FakeRouterEmbedder:
+        def embed(self, texts: list[str]):
+            out = []
+            for t in texts:
+                low = t.lower()
+                if "mơ hồ" in low:
+                    out.append(np.array([0.5, 0.5, 0.0, 0.0, 0.0], dtype=np.float32))
+                elif any(k in low for k in ("python", "pytest", "bot", "code", "git", "hộp cát")):
+                    out.append(route_vectors["dev"])
+                elif any(k in low for k in ("notepad", "windows", "winget", "powershell", "edge", "ổ cứng", "tiến trình")):
+                    out.append(route_vectors["sysadmin"])
+                elif any(k in low for k in ("giá vàng", "web", "youtube", "csv", "thị trường", "internet")):
+                    out.append(route_vectors["research"])
+                elif any(k in low for k in ("slide", "pptx", "giáo trình", "marp", "flashcard", "ôn tập", "dàn ý")):
+                    out.append(route_vectors["study"])
+                else:
+                    out.append(route_vectors["chat"])
+            return out
+
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    fallback_json = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="chain",
+        target_crews=[3, 2],
+        action_brief="Chuỗi nghiên cứu rồi viết bot",
+    ).model_dump_json()
+    mock_llm.chat.return_value = {"message": {"content": fallback_json}}
+
+    gk = GatekeeperAgent(mock_llm, embedder=FakeRouterEmbedder())
+
+    # 1. Độ tin cậy cao -> định tuyến thẳng bằng Semantic Router, KHÔNG gọi LLM
+    d_win = gk.analyze("Mở phần mềm Notepad giúp mình")
+    assert d_win.routed_by == "semantic_router"
+    assert d_win.execution_mode == "direct"
+    assert d_win.direct_agent_id == "sysadmin"
+    assert mock_llm.chat.call_count == 0
+
+    # 2. Câu hỏi mơ hồ (độ cách biệt thấp) -> fallback sang LLM Gatekeeper
+    d_ambig = gk.analyze("Yêu cầu mơ hồ cần phân tích thêm")
+    assert d_ambig.routed_by == "llm"
+    assert mock_llm.chat.call_count == 1
+
+    # 3. Tác vụ phức tạp dạng chain -> bỏ qua Semantic Router, fallback sang LLM Gatekeeper
+    d_chain = gk.analyze("Cào dữ liệu giá vàng từ web rồi viết bot Python gửi cảnh báo")
+    assert d_chain.routed_by == "llm"
+    assert d_chain.execution_mode == "chain"
+    assert mock_llm.chat.call_count == 2
+
+
+def test_static_prefix_caching_and_observation_masking(guardrails: PermissionGuardrails) -> None:
+    from core.llm_client import mask_old_tool_observations
+    from core.orchestrator import CHAT_ASSISTANT_SYSTEM_PROMPT
+
+    # 1. Static Prefix Caching trong _run_natural_chat: system prompt bất biến, phần động nằm ở user message
+    captured_messages: list[list[dict]] = []
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+
+    def spy_chat(messages, role_cfg, json_schema=None, tools=None):
+        captured_messages.append(messages)
+        if json_schema is not None:
+            return {"message": {"content": GatekeeperDecision(is_clear=True, execution_mode="chat").model_dump_json()}}
+        return {"message": {"content": "Trả lời gọn."}}
+
+    mock_llm.chat.side_effect = spy_chat
+    orch = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=False, enable_dense_rag=False)
+    orch.memory.add_note("Tên người dùng: Hưng")
+    orch.handle_request("Giải thích nhanh định lý Bayes là gì?")
+
+    chat_msgs = captured_messages[-1]
+    assert chat_msgs[0]["role"] == "system"
+    assert chat_msgs[0]["content"] == CHAT_ASSISTANT_SYSTEM_PROMPT
+    assert "[Thời gian hiện tại" not in chat_msgs[0]["content"]
+    assert "Tên người dùng: Hưng" not in chat_msgs[0]["content"]
+    assert "[Thời gian hiện tại" in chat_msgs[-1]["content"]
+    assert "Tên người dùng: Hưng" in chat_msgs[-1]["content"]
+
+    # 2. Observation Masking: nén kết quả tool cũ từ 2 bước trước, giữ nguyên văn bước gần nhất
+    long_old = "A" * 500
+    long_new = "B" * 500
+    raw_msgs = [
+        {"role": "system", "content": "static_sys"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_file", "arguments": {}}}]},
+        {"role": "tool", "name": "read_file", "content": long_old},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "web_search", "arguments": {}}}]},
+        {"role": "tool", "name": "web_search", "content": long_new},
+    ]
+    masked = mask_old_tool_observations(raw_msgs, keep_recent_steps=1, preview_chars=200)
+    assert masked[3]["content"].startswith("[Đã rút gọn kết quả cũ của tool read_file:")
+    assert len(masked[3]["content"]) < 280
+    assert masked[5]["content"] == long_new
+
+
+def test_idle_queue_defers_reflection_until_foreground_done(tmp_path: Path) -> None:
+    import time
+    from core.memory import UserMemoryStore
+
+    client = OllamaClient()
+    events_order: list[str] = []
+
+    def fake_chat(messages, role_cfg, json_schema=None, tools=None):
+        events_order.append("reflection_called")
+        return {
+            "message": {
+                "content": json.dumps(
+                    {"should_learn": True, "lesson": "Luôn trả lời ngắn gọn dưới 5 dòng"},
+                    ensure_ascii=False,
+                )
+            }
+        }
+
+    client.chat = fake_chat  # type: ignore[method-assign]
+    store = UserMemoryStore(tmp_path)
+    role_cfg = get_role_config("gatekeeper", model_name="qwen3:14b")
+
+    with client.foreground_session():
+        assert client.is_busy() is True
+        scheduled = store.reflect_in_background(
+            "Sai rồi, dài quá, trả lời ngắn gọn thôi!",
+            "Câu trả lời rất dài trước đó",
+            client,
+            role_cfg,
+        )
+        assert scheduled is True
+        time.sleep(0.08)
+        # Trong lúc phiên chat chính đang bận, tác vụ nền tuyệt đối chưa được gọi Ollama
+        assert events_order == []
+        events_order.append("foreground_done")
+
+    assert client.is_busy() is False
+    assert client.wait_idle_queue(timeout=3.0) is True
+    assert events_order == ["foreground_done", "reflection_called"]
+    assert any("ngắn gọn" in l for l in store.list_lessons())

@@ -1,0 +1,109 @@
+# Chính sách Bộ Khóa An Toàn (Lớp 3 - Permission Guardrails)
+version: "1.2"
+
+paths:
+  workspace_root: "workspace"
+  sandbox_root: "workspace/sandbox"
+  handoff_root: "workspace/handoff"
+  templates_root: "workspace/templates"
+  logs_root: "logs"
+
+truncation:
+  terminal_max_tail_lines: 70
+  terminal_error_keywords:
+    - "Error"
+    - "Exception"
+    - "Traceback"
+    - "FAILED"
+    - "FATAL"
+  file_reader_default_lines: 150
+  file_reader_max_lines: 200
+
+green_level:
+  description: "Tự động chạy sau khi người dùng duyệt Action Brief ở Lớp 1"
+  command_allowlist:
+    - "pytest"
+    - "git status"
+    - "git diff"
+    - "git log"
+    - "pip list"
+    - "python --version"
+    - "winget list"
+    - "dir"
+    - "ls"
+    - "where"
+    - "whoami"
+  strip_env_patterns:
+    - "TOKEN"
+    - "SECRET"
+    - "API_KEY"
+    - "APIKEY"
+    - "PASSWORD"
+    - "CREDENTIAL"
+    - "TELEGRAM"
+    - "GOOGLE_"
+    - "AWS_"
+    - "OPENAI_"
+    - "ANTHROPIC_"
+    - "GEMINI_"
+    - "PRIVATE_KEY"
+
+yellow_level:
+  description: "Dừng lần 2 in nguyên văn lệnh và chờ xác nhận OK (hỗ trợ Batch Approval)"
+  requires_approval_prefixes:
+    - "winget install"
+    - "winget upgrade"
+    - "winget uninstall"
+    - "pip install"
+    - "pip uninstall"
+    - "npm install"
+    - "choco install"
+    - "setx"
+    - "schtasks"
+    - "powershell"
+  external_api_indicators:
+    - "api.telegram.org"
+    - "telebot"
+    - "telegram.ext"
+    - "aiogram"
+    - "gspread"
+    - "sheets.googleapis.com"
+    - "googleapiclient"
+    - "smtplib"
+    - "discord.com/api/webhooks"
+    - "hooks.slack.com"
+
+red_level:
+  description: "Cấm cứng trong mã nguồn Python - tuyệt đối không thực thi"
+  blocked_command_patterns:
+    - "(?i)\\breg(\\.exe)?\\s+(add|delete|import|save|restore)"
+    - "(?i)system32"
+    - "(?i)syswow64"
+    - "(?i)netsh\\s+(advfirewall|firewall).*\\boff\\b"
+    - "(?i)set-netfirewallprofile.*-enabled\\s+(false|\\$false|0)"
+    - "(?i)set-mppreference"
+    - "(?i)(disable|uninstall).*defender"
+    - "(?i)sc(\\.exe)?\\s+(stop|delete|config)\\s+(windefend|mpssvc|wscsvc)"
+    - "(?i)\\bformat(\\.com)?\\s+[a-z]:"
+    - "(?i)\\bdiskpart\\b"
+    - "(?i)\\bbcdedit\\b"
+    - "(?i)\\bvssadmin\\s+delete"
+    - "(?i)\\bcipher\\s+/w"
+    - "(?i)rm\\s+-[rf]{1,2}\\s+(/|[a-z]:)"
+    - "(?i)\\b(del|erase)\\b.*(/s|/q|/f).*[a-z]:\\\\"
+    - "(?i)\\b(rd|rmdir)\\b.*(/s|/q).*[a-z]:\\\\"
+    - "(?i)remove-item\\b.*([a-z]:\\\\|\\.\\.[\\\\/])"
+    - "(?i)(invoke-webrequest|iwr|irm|curl|wget).*\\|\\s*(iex|invoke-expression|sh|bash|cmd|powershell)"
+    - "(?i)(\\.ssh|id_rsa|id_ed25519|ntuser\\.dat|\\bsam\\b|credentials\\.json)"
+  blocked_path_prefixes:
+    - "C:\\Windows"
+    - "C:\\Program Files"
+    - "C:\\Program Files (x86)"
+    - "C:\\ProgramData"
+  sensitive_filenames:
+    - ".env"
+    - "ollama.env"
+    - "id_rsa"
+    - "id_ed25519"
+    - "credentials.json"
+    - "service_account.json"

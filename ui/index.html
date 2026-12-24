@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalAI — Không gian làm việc cá nhân</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="drop-overlay" id="dropOverlay" aria-hidden="true">
+    <div class="drop-box">Thả tệp vào đây để đính kèm vào cuộc trò chuyện (PDF, Excel, CSV, Word, Code...)</div>
+  </div>
+
+  <div class="workstation" id="workstationRoot">
+    <!-- Left Sidebar matching screenshot -->
+    <aside class="rail" id="sidebarRail" aria-label="Danh sách hội thoại & công cụ">
+      <div class="rail-toolbar">
+        <div class="brand-cluster" title="LocalAI chạy cục bộ tại D:\LocalAI">
+          <span class="brand-glyph">A</span>
+          <span class="brand-status-dot" id="ollamaDot"></span>
+        </div>
+        <div class="toolbar-icons">
+          <button type="button" class="icon-btn" id="collapseRailBtn" title="Thu gọn thanh bên">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="navBackBtn" title="Quay lại hội thoại trước" disabled>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M19 12H5M11 18l-6-6 6-6"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="navFwdBtn" title="Tiến tới hội thoại tiếp" disabled>
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="searchToggleBtn" title="Tìm kiếm hội thoại (Ctrl+K)">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="rail-search" id="railSearchWrap" hidden>
+        <input type="text" id="convSearchInput" placeholder="Tìm hội thoại..." autocomplete="off" />
+      </div>
+
+      <div class="rail-primary-nav">
+        <button type="button" class="new-conv-btn" id="newChatBtn">
+          <span class="plus-sign">+</span>
+          <span>New Conversation</span>
+        </button>
+
+        <button type="button" class="nav-row-btn" id="openKnowledgeBtn">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>Kho tri thức (RAG)</span>
+          <span class="nav-count" id="kbCountBadge">0</span>
+        </button>
+
+        <button type="button" class="nav-row-btn" id="openMemoryBtn">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M17.5 14v7M14 17.5h7"/></svg>
+          <span>Kinh nghiệm & Hộp cát</span>
+          <span class="nav-count" id="memCountBadge">0</span>
+        </button>
+      </div>
+
+      <div class="conv-sections">
+        <div id="pinnedSection" hidden>
+          <div class="section-head">
+            <span class="section-label">Pinned</span>
+          </div>
+          <ul class="conv-list" id="pinnedList"></ul>
+        </div>
+
+        <div class="idle-section">
+          <div class="section-head">
+            <span class="section-label" id="idleSectionLabel">Idle</span>
+            <button type="button" class="icon-btn-sm" id="filterArchivedBtn" title="Hiện / Ẩn hội thoại đã lưu trữ (Archive)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="8" cy="6" r="2" fill="currentColor"/><circle cx="16" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/></svg>
+            </button>
+          </div>
+          <ul class="conv-list" id="convList"></ul>
+          <button type="button" class="show-more-btn" id="showMoreBtn" hidden>Show More</button>
+        </div>
+      </div>
+
+      <div class="rail-footer">
+        <span id="modelLabel">qwen3:14b</span>
+        <span id="gpuSummary">Đang kiểm tra...</span>
+      </div>
+    </aside>
+
+    <!-- Main Conversation Desk -->
+    <main class="desk">
+      <header class="desk-topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn" id="expandRailBtn" title="Mở thanh bên" hidden>
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+          </button>
+          <h1 class="active-conv-title" id="activeConvTitle">Cuộc trò chuyện mới</h1>
+        </div>
+        <div class="topbar-right">
+          <span class="local-pill" id="topGpuPill">D:\LocalAI</span>
+        </div>
+      </header>
+
+      <div class="stream" id="chatStream" role="log" aria-live="polite">
+        <div class="welcome" id="welcomeBlock">
+          <h2 class="welcome-heading">Hôm nay bạn muốn làm việc gì?</h2>
+          <p class="welcome-copy">
+            Trò chuyện tự nhiên, dán link YouTube/bài báo để tóm tắt, nạp tài liệu riêng vào <strong>Kho tri thức (RAG)</strong> để AI học lâu dài, hoặc góp ý thẳng để AI tự rút kinh nghiệm cho các lần sau.
+          </p>
+
+          <div class="prompt-grid">
+            <button type="button" class="prompt-chip" data-prompt="Mở ứng dụng Arduino trên máy giúp mình">
+              <span class="chip-title">Mở phần mềm trên máy</span>
+              <span class="chip-desc">Tự quét đúng shortcut thật trên Windows (Arduino, Gemini, LocalSend...)</span>
+            </button>
+            <button type="button" class="prompt-chip" data-prompt="Tra cứu giúp mình tin tức công nghệ AI nổi bật hôm nay">
+              <span class="chip-title">Tra cứu web & Tóm tắt YouTube</span>
+              <span class="chip-desc">Dán link YouTube hoặc hỏi sự kiện mới nhất kèm nguồn rõ ràng</span>
+            </button>
+            <button type="button" class="prompt-chip" data-prompt="Tạo tệp slide thuyết trình gioi_thieu_local_ai.pptx gồm 4 trang về hệ thống AI cá nhân tự học cục bộ">
+              <span class="chip-title">Thiết kế slide PowerPoint 16:9</span>
+              <span class="chip-desc">Đóng gói tự động ra tệp .pptx trình bày hiện đại, tải ngay trong chat</span>
+            </button>
+            <button type="button" class="prompt-chip" data-prompt="Từ giờ khi tóm tắt video YouTube, hãy luôn chia thành các ý chính ngắn gọn kèm mốc thời gian [MM:SS] nhé">
+              <span class="chip-title">Dạy thói quen mới cho AI</span>
+              <span class="chip-desc">AI tự đúc kết thành quy tắc dài hạn lưu vào sổ tay kinh nghiệm</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <footer class="composer-wrap">
+        <div class="attachment-tray" id="attachmentTray" hidden></div>
+        <form class="composer" id="chatForm">
+          <input type="file" id="fileInput" multiple hidden />
+          <button type="button" class="btn-attach" id="attachBtn" title="Đính kèm tệp vào cuộc trò chuyện này">
+            + Tệp
+          </button>
+          <button
+            type="button"
+            class="btn-think-toggle"
+            id="thinkToggleBtn"
+            aria-pressed="false"
+            title="Bật/Tắt chế độ suy luận sâu (Thinking) cho Qwen3"
+          >
+            <span class="think-dot" aria-hidden="true"></span>
+            <span>Think</span>
+          </button>
+          <textarea
+            id="messageInput"
+            rows="1"
+            placeholder="Nhắn tự nhiên, dán link YouTube, hoặc thả tệp vào đây..."
+            aria-label="Nội dung tin nhắn"
+          ></textarea>
+          <button type="submit" class="btn-primary" id="sendBtn">Gửi</button>
+        </form>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Floating Context Menu matching screenshot (Rename, Pin, Mark Unread | Copy, Fork, Split | Archive, Delete) -->
+  <div class="ctx-menu" id="convContextMenu" role="menu" hidden>
+    <button type="button" class="ctx-item" data-action="rename">
+      <span class="ctx-left">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+        <span>Rename</span>
+      </span>
+    </button>
+    <button type="button" class="ctx-item" data-action="pin">
+      <span class="ctx-left">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 17v5"/><path d="M9 3h6l-1 7 3 3v2H7v-2l3-3-1-7z"/></svg>
+        <span id="ctxPinLabel">Pin</span>
+      </span>
+      <span class="ctx-shortcut">Alt+Shift+P</span>
+    </button>
+    <button type="button" class="ctx-item" data-action="unread">
+      <span class="ctx-left">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h11"/><circle cx="19" cy="5" r="3" fill="currentColor"/></svg>
+        <span id="ctxUnreadLabel">Mark Unread</span>
+      </span>
+    </button>
+    <div class="ctx-divider"></div>
+    <button type="button" class="ctx-item" data-action="copy">
+      <span class="ctx-left">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <span>Copy</span>
+      </span>
+      <span class="ctx-chevron">›</span>
+    </button>
+    <button type="button" class="ctx-item" data-action="fork">
+      <span class="ctx-left">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2M12 13.5v2"/></svg>
+        <span>Fork</span>
+      </span>
+      <span class="ctx-chevron">›</span>
+    </button>
+    <button type="button" class="ctx-item" data-action="split">
+      <span class="ctx-left">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/></svg>
+        <span>Split</span>
+      </span>
+      <span class="ctx-chevron">›</span>
+    </button>
+    <div class="ctx-divider"></div>
+    <button type="button" class="ctx-item" data-action="archive">
+      <span class="ctx-left">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+        <span id="ctxArchiveLabel">Archive</span>
+      </span>
+      <span class="ctx-shortcut">Ctrl+Alt+A</span>
+    </button>
+    <button type="button" class="ctx-item ctx-danger" data-action="delete">
+      <span class="ctx-left">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+        <span>Delete</span>
+      </span>
+    </button>
+  </div>
+
+  <!-- Modal 1: Kho Tri Thức Dài Hạn (Local RAG) -->
+  <div class="modal-backdrop" id="knowledgeModal" hidden>
+    <div class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title">Kho tri thức dài hạn (Local RAG)</h2>
+          <p class="modal-sub">Tài liệu nạp vào đây được nhúng vector đa ngôn ngữ trên CPU (tốn 0 MB VRAM) và AI sẽ tự động tra cứu lâu dài qua mọi cuộc trò chuyện.</p>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="knowledgeModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="kb-upload-bar">
+          <input type="file" id="kbFileInput" multiple hidden />
+          <button type="button" class="btn-primary" id="kbUploadBtn">+ Nạp tài liệu mới (PDF, Word, Excel, Markdown, Code...)</button>
+          <span class="kb-status" id="kbUploadStatus">Thư mục: <code>D:\LocalAI\workspace\knowledge</code></span>
+        </div>
+        <ul class="drawer-list" id="kbDocList"></ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Kinh Nghiệm Đã Học & Tệp Hộp Cát -->
+  <div class="modal-backdrop" id="memoryModal" hidden>
+    <div class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title">Kinh nghiệm đã học & Hộp cát</h2>
+          <p class="modal-sub">AI tự rút kinh nghiệm khi bạn góp ý/sửa sai, đồng thời quản lý hồ sơ cá nhân và các tệp tạo ra trong <code>workspace/sandbox</code>.</p>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="memoryModal">✕</button>
+      </div>
+      <div class="modal-body modal-cols">
+        <div class="modal-col">
+          <h3 class="col-heading">Bài học & Thói quen rút kinh nghiệm</h3>
+          <form class="inline-add-form" id="addLessonForm">
+            <input type="text" id="lessonInput" placeholder="Dạy thêm quy tắc, VD: Luôn trả lời ngắn gọn..." />
+            <button type="submit" class="btn-mini">Thêm</button>
+          </form>
+          <ul class="drawer-list" id="lessonList"></ul>
+
+          <h3 class="col-heading" style="margin-top:18px;">Hồ sơ cá nhân</h3>
+          <form class="inline-add-form" id="addNoteForm">
+            <input type="text" id="noteInput" placeholder="VD: Sinh viên CNTT trường FPT..." />
+            <button type="submit" class="btn-mini">Thêm</button>
+          </form>
+          <ul class="drawer-list" id="noteList"></ul>
+        </div>
+
+        <div class="modal-col">
+          <h3 class="col-heading">Tệp sinh ra trong hộp cát (Sandbox)</h3>
+          <ul class="drawer-list" id="sandboxModalList"></ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toastMsg" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

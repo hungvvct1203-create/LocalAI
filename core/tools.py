@@ -1,0 +1,900 @@
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+import requests
+
+from core.guardrails import PermissionGuardrails
+from core.handoff import HandoffManager
+from core.rag import LocalKnowledgeRAG
+
+MAX_TOOLS_PER_AGENT = 4
+
+
+class ToolRegistry:
+    """Kho công cụ có kiểm duyệt Guardrails và phân bổ tối đa 3-4 tool cho mỗi vai trò (Mục 5.C)."""
+
+    def __init__(
+        self,
+        guardrails: PermissionGuardrails,
+        handoff: HandoffManager,
+        rag: LocalKnowledgeRAG | None = None,
+    ) -> None:
+        self.guardrails = guardrails
+        self.handoff = handoff
+        self.rag = rag
+        self._schemas: dict[str, dict[str, Any]] = {}
+        self._handlers: dict[str, Callable[..., Any]] = {}
+        self._register_all_tools()
+
+    def _register(self, name: str, description: str, parameters: dict[str, Any], handler: Callable[..., Any]) -> None:
+        self._schemas[name] = {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            },
+        }
+        self._handlers[name] = handler
+
+    def get_tools_for_role(self, role_id: str) -> tuple[list[dict[str, Any]], dict[str, Callable[..., Any]]]:
+        role_tool_names = ROLE_TOOL_MATRIX.get(role_id, [])
+        if len(role_tool_names) > MAX_TOOLS_PER_AGENT:
+            raise RuntimeError(
+                f"Vi phạm thiết kế: Vai trò {role_id} có {len(role_tool_names)} tool (> {MAX_TOOLS_PER_AGENT})."
+            )
+        schemas = [self._schemas[n] for n in role_tool_names]
+        handlers = {n: self._handlers[n] for n in role_tool_names}
+        return schemas, handlers
+
+    # ------------------------------------------------------------------
+    # Tool definitions (mọi thao tác đều đi qua Guardrails)
+    # ------------------------------------------------------------------
+    def _register_all_tools(self) -> None:
+        self._register(
+            name="read_file",
+            description=(
+                "Đọc tệp văn bản trong workspace/ có phân trang (mặc định 150 dòng, tối đa 200 dòng/lần) "
+                "hoặc lọc tìm dòng theo từ khóa `keyword` cho tài liệu dài."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Đường dẫn tệp trong workspace/"},
+                    "start_line": {"type": "integer", "default": 1},
+                    "end_line": {"type": "integer"},
+                    "keyword": {"type": "string", "description": "Từ khóa tùy chọn để tìm nhanh vị trí dòng"},
+                },
+                "required": ["path"],
+            },
+            handler=self.tool_read_file,
+        )
+
+        self._register(
+            name="list_dir",
+            description="Liệt kê danh sách tệp và thư mục con (chỉ đọc) trong workspace/.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "default": "workspace/sandbox"},
+                },
+            },
+            handler=self.tool_list_dir,
+        )
+
+        self._register(
+            name="write_sandbox_file",
+            description=(
+                "Tạo hoặc ghi đè tệp bên trong workspace/sandbox/ (qua Path Traversal Guard; "
+                "tự động chụp Git Auto-Snapshot ở tầng code trước khi ghi đè tệp đã tồn tại)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "relative_path": {"type": "string", "description": "Đường dẫn tương đối trong workspace/sandbox/"},
+                    "content": {"type": "string", "description": "Nội dung cần ghi"},
+                },
+                "required": ["relative_path", "content"],
+            },
+            handler=self.tool_write_sandbox_file,
+        )
+
+        self._register(
+            name="sys_info_readonly",
+            description="Khảo sát thông tin máy Windows chỉ đọc (OS, Python, danh sách winget/pip).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "enum": ["os", "python", "winget_list", "pip_list"],
+                        "default": "os",
+                    }
+                },
+            },
+            handler=self.tool_sys_info_readonly,
+        )
+
+        self._register(
+            name="find_windows_app",
+            description=(
+                "Tìm đường dẫn thật của phần mềm hoặc shortcut (.lnk / .exe) đã cài trên máy Windows này "
+                "(quét Desktop, Start Menu, AppData\\Local\\Programs, Registry App Paths, PATH). "
+                "BẮT BUỘC gọi công cụ này trước khi mở bất kỳ phần mềm nào trên máy."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string",
+                        "description": "Tên phần mềm cần tìm, ví dụ: 'arduino', 'gemini', 'ubuntu', 'localsend', 'edge'",
+                    }
+                },
+                "required": ["app_name"],
+            },
+            handler=self.tool_find_windows_app,
+        )
+
+        self._register(
+            name="run_yellow_batch",
+            description="Chạy chuỗi lệnh setup PowerShell/CLI theo cơ chế Duyệt theo lô (Mức Vàng). Dừng ngay nếu 1 lệnh lỗi.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "commands": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Danh sách các lệnh cần thực thi theo thứ tự",
+                    }
+                },
+                "required": ["commands"],
+            },
+            handler=self.tool_run_yellow_batch,
+        )
+
+        self._register(
+            name="git_auto_snapshot",
+            description="Chủ động lưu snapshot Git (git stash push -u) cho thư mục dự án trong sandbox/.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "subdir": {"type": "string", "default": ""},
+                },
+            },
+            handler=self.tool_git_auto_snapshot,
+        )
+
+        self._register(
+            name="run_sandbox_python",
+            description=(
+                "Chạy script Python trong workspace/sandbox/ (Mức Xanh tự tước API key; "
+                "nếu script gọi API ngoài như Telegram/Google Sheets sẽ tự dừng xin duyệt Mức Vàng)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "script_path": {"type": "string", "description": "Đường dẫn script .py trong sandbox/"},
+                },
+                "required": ["script_path"],
+            },
+            handler=self.tool_run_sandbox_python,
+        )
+
+        self._register(
+            name="run_sandbox_pytest",
+            description="Chạy bộ kiểm thử pytest trong workspace/sandbox/ (Mức Xanh, đã tước API key/token thật).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "default": "."},
+                },
+            },
+            handler=self.tool_run_sandbox_pytest,
+        )
+
+        self._register(
+            name="web_search",
+            description="Tìm kiếm thông tin web qua DuckDuckGo (trả về tiêu đề, URL gốc, đoạn trích để bám nguồn).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer", "default": 5},
+                },
+                "required": ["query"],
+            },
+            handler=self.tool_web_search,
+        )
+
+        self._register(
+            name="convert_doc_to_md",
+            description=(
+                "Trích xuất trực tiếp nội dung từ link YouTube (lấy tiêu đề, mô tả, toàn bộ lời thoại/phụ đề), "
+                "link trang web http(s)://, hoặc tệp tài liệu (PDF/DOCX/HTML) trong workspace/ sang Markdown sạch."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "source_path": {
+                        "type": "string",
+                        "description": "Link YouTube, URL http(s):// hoặc đường dẫn tệp trong workspace/",
+                    },
+                    "output_md_name": {
+                        "type": "string",
+                        "default": "extracted_content.md",
+                        "description": "Tên tệp .md lưu tạm trong sandbox/ (mặc định extracted_content.md)",
+                    },
+                },
+                "required": ["source_path"],
+            },
+            handler=self.tool_convert_doc_to_md,
+        )
+
+        self._register(
+            name="write_handoff_brief",
+            description="Ghi tệp bàn giao workspace/handoff/brief.md (dưới 1.500 từ) hoặc tệp dữ liệu thô cho tổ chạy sau.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "default": "brief.md"},
+                    "content": {"type": "string"},
+                },
+                "required": ["content"],
+            },
+            handler=self.tool_write_handoff_brief,
+        )
+
+        self._register(
+            name="build_slides_from_json",
+            description="Đóng gói JSON cấu trúc slide (title, slides[{title, bullets, notes}]) vào template .pptx chuẩn (không cấp Terminal).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "json_path": {"type": "string", "description": "Đường dẫn tệp JSON mô tả slide trong sandbox/"},
+                    "template_name": {"type": "string", "default": "default_template.pptx"},
+                    "output_name": {"type": "string", "default": "presentation.pptx"},
+                },
+                "required": ["json_path"],
+            },
+            handler=self.tool_build_slides_from_json,
+        )
+
+        self._register(
+            name="convert_marp_to_slides",
+            description="Chuyển tệp Markdown chuẩn Marp trong sandbox/ sang .pptx hoặc .pdf qua marp-cli nếu có.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "md_path": {"type": "string"},
+                    "format": {"type": "string", "enum": ["pptx", "pdf"], "default": "pdf"},
+                },
+                "required": ["md_path"],
+            },
+            handler=self.tool_convert_marp_to_slides,
+        )
+
+        self._register(
+            name="search_knowledge_base",
+            description=(
+                "Truy xuất chủ động Kho tri thức cá nhân cục bộ (Local Hybrid RAG: BM25 + Multilingual E5 + Reranker). "
+                "CHỈ gọi khi cần tra cứu tài liệu người dùng đã nạp, quy định, ghi chú, báo cáo hoặc mã nguồn nội bộ."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Câu hỏi hoặc từ khóa cần tra cứu trong kho tri thức"},
+                    "top_k": {"type": "integer", "default": 4},
+                },
+                "required": ["query"],
+            },
+            handler=self.tool_search_knowledge_base,
+        )
+
+    # ------------------------------------------------------------------
+    # Handlers
+    # ------------------------------------------------------------------
+    def tool_read_file(
+        self,
+        path: str,
+        start_line: int = 1,
+        end_line: int | None = None,
+        keyword: str | None = None,
+    ) -> str:
+        return self.guardrails.read_file_paginated(
+            path,
+            start_line=start_line,
+            end_line=end_line,
+            keyword=keyword,
+        )
+
+    def tool_list_dir(self, path: str = "workspace/sandbox") -> str:
+        resolved = self.guardrails.assert_readable_path(path)
+        if not resolved.exists() or not resolved.is_dir():
+            return f"Không tìm thấy thư mục: {resolved}"
+        items = sorted(resolved.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+        lines = [f"[{'DIR' if p.is_dir() else 'FILE'}] {p.name}" for p in items[:100]]
+        return "\n".join(lines) if lines else "(Thư mục trống)"
+
+    def tool_write_sandbox_file(self, relative_path: str, content: str) -> str:
+        target, snap_note = self.guardrails.write_sandbox_file_guarded(relative_path, content)
+        if snap_note:
+            return f"Đã ghi tệp an toàn trong sandbox: {target} | Auto-Snapshot: {snap_note}"
+        return f"Đã ghi tệp an toàn trong sandbox: {target}"
+
+    def tool_sys_info_readonly(self, query: str = "os") -> str:
+        if query == "os":
+            return json.dumps(
+                {
+                    "system": platform.system(),
+                    "release": platform.release(),
+                    "version": platform.version(),
+                    "machine": platform.machine(),
+                    "python": sys.version,
+                },
+                ensure_ascii=False,
+            )
+        if query == "python":
+            res = self.guardrails.run_sandbox_command("python --version")
+            return res.stdout_truncated or res.stderr_truncated
+        if query == "winget_list":
+            res = self.guardrails.run_sandbox_command("winget list")
+            return res.stdout_truncated or res.stderr_truncated
+        if query == "pip_list":
+            res = self.guardrails.run_sandbox_command("pip list")
+            return res.stdout_truncated or res.stderr_truncated
+        return "Không tìm thấy dữ liệu xác thực"
+
+    def tool_find_windows_app(self, app_name: str) -> str:
+        """Quét chỉ-đọc các vị trí thật trên Windows để lấy đúng đường dẫn .lnk / .exe (không đoán mò)."""
+        needle = app_name.strip().lower()
+        if not needle:
+            return "Tên ứng dụng trống."
+        tokens = [t for t in needle.replace("-", " ").replace("_", " ").split() if t]
+
+        def _matches(label: str) -> bool:
+            low = label.lower()
+            return needle in low or (bool(tokens) and all(tok in low for tok in tokens))
+
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def _add(kind: str, path_str: str) -> None:
+            key = path_str.lower()
+            if key not in seen:
+                seen.add(key)
+                found.append(f"[{kind}] {path_str}")
+
+        # 1. Quét Shortcut trên Desktop & Start Menu (ưu tiên cao nhất vì giữ đúng tham số người dùng ghim)
+        shortcut_roots = [
+            Path(os.environ.get("USERPROFILE", "")) / "Desktop",
+            Path(os.environ.get("PUBLIC", "C:\\Users\\Public")) / "Desktop",
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.environ.get("PROGRAMDATA", "C:\\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        for root in shortcut_roots:
+            if not root.exists():
+                continue
+            try:
+                for p in root.rglob("*"):
+                    if p.suffix.lower() in {".lnk", ".url", ".exe"} and _matches(p.stem):
+                        _add("Shortcut/App", str(p))
+                        if len(found) >= 12:
+                            break
+            except OSError:
+                continue
+
+        # 2. Quét %LOCALAPPDATA%\Programs và ổ D:\ (1-2 cấp thư mục)
+        program_roots = [
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Google",
+            Path(os.environ.get("PROGRAMFILES", "C:\\Program Files")),
+            Path(os.environ.get("PROGRAMFILES(X86)", "C:\\Program Files (x86)")),
+            Path("D:\\"),
+        ]
+        for root in program_roots:
+            if not root.exists():
+                continue
+            try:
+                for sub in root.iterdir():
+                    if not sub.is_dir():
+                        if sub.suffix.lower() == ".exe" and _matches(sub.stem):
+                            _add("Executable", str(sub))
+                        continue
+                    if _matches(sub.name):
+                        for exe in sub.glob("*.exe"):
+                            if "unins" not in exe.stem.lower():
+                                _add("Executable", str(exe))
+            except OSError:
+                continue
+
+        # 3. Quét Windows Registry App Paths & PATH
+        if sys.platform == "win32":
+            import winreg
+
+            reg_key_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(hive, reg_key_path) as base_key:
+                        idx = 0
+                        while True:
+                            try:
+                                sub_name = winreg.EnumKey(base_key, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            if _matches(sub_name):
+                                try:
+                                    with winreg.OpenKey(base_key, sub_name) as sk:
+                                        val, _ = winreg.QueryValueEx(sk, "")
+                                        if val and Path(str(val).strip('"')).exists():
+                                            _add("Registry AppPath", str(val).strip('"'))
+                                except OSError:
+                                    pass
+                except OSError:
+                    pass
+
+        which_hit = shutil.which(needle)
+        if which_hit:
+            _add("PATH", which_hit)
+
+        if not found:
+            return f"Không tìm thấy phần mềm '{app_name}' cài đặt trên máy."
+        return "\n".join(found[:10])
+
+    def tool_run_yellow_batch(self, commands: list[str]) -> str:
+        results = self.guardrails.run_yellow_batch(commands)
+        summary = []
+        for r in results:
+            summary.append(
+                f"CMD: {r.command}\nEXIT: {r.returncode}\nSTDOUT:\n{r.stdout_truncated}\n"
+                f"STDERR:\n{r.stderr_truncated}\nLOG: {r.full_log_path}"
+            )
+        return "\n---\n".join(summary) if summary else "Không có lệnh nào được chạy."
+
+    def tool_git_auto_snapshot(self, subdir: str = "") -> str:
+        target = self.guardrails.assert_in_sandbox(subdir) if subdir else self.guardrails.sandbox_root
+        return self.guardrails.auto_git_snapshot(target)
+
+    def tool_run_sandbox_python(self, script_path: str) -> str:
+        res = self.guardrails.run_sandbox_python_script(script_path, python_executable=sys.executable)
+        return (
+            f"RISK: {res.risk_level.value}\nEXIT: {res.returncode}\n"
+            f"STDOUT:\n{res.stdout_truncated}\nSTDERR:\n{res.stderr_truncated}\nLOG: {res.full_log_path}"
+        )
+
+    def tool_run_sandbox_pytest(self, target: str = ".") -> str:
+        resolved = self.guardrails.assert_in_sandbox(target)
+        res = self.guardrails.run_sandbox_command(f"pytest \"{resolved}\"")
+        return (
+            f"EXIT: {res.returncode}\nSTDOUT:\n{res.stdout_truncated}\n"
+            f"STDERR:\n{res.stderr_truncated}\nLOG: {res.full_log_path}"
+        )
+
+    def tool_web_search(self, query: str, max_results: int = 5) -> str:
+        try:
+            try:
+                from ddgs import DDGS  # type: ignore
+            except ImportError:
+                from duckduckgo_search import DDGS  # type: ignore
+
+            limit = min(int(max_results or 5), 8)
+            ddgs = DDGS()
+            results: list[dict[str, Any]] = []
+
+            # Ưu tiên backend duckduckgo (URL gốc sạch), tự fallback sang auto nếu bị giới hạn
+            cleaned = query.replace('"', "").strip()
+            attempts = [
+                (query, "vn-vi", "duckduckgo"),
+                (cleaned, "vn-vi", "duckduckgo"),
+                (cleaned, "vn-vi", "auto"),
+                (cleaned, "wt-wt", "auto"),
+            ]
+            seen_attempts: set[tuple[str, str, str]] = set()
+            for q_try, reg, bkend in attempts:
+                if not q_try or (q_try, reg, bkend) in seen_attempts:
+                    continue
+                seen_attempts.add((q_try, reg, bkend))
+                try:
+                    results = list(ddgs.text(q_try, region=reg, backend=bkend, max_results=limit))
+                    if results:
+                        break
+                except Exception:
+                    continue
+
+            if not results:
+                return (
+                    f"Chưa có kết quả cho truy vấn '{query}'. "
+                    "Hãy gọi lại `web_search` với cụm từ khóa ngắn hơn (3-5 từ chính, bỏ ngày/năm hoặc từ thừa)."
+                )
+            lines = []
+            for idx, r in enumerate(results, start=1):
+                lines.append(
+                    f"{idx}. {r.get('title', '')}\n   URL: {r.get('href', '')}\n   Trích đoạn: {r.get('body', '')}"
+                )
+            return "\n".join(lines)
+        except ImportError:
+            return "Không tìm thấy dữ liệu xác thực (chưa cài gói ddgs)."
+        except Exception as exc:
+            return f"Không tìm thấy dữ liệu xác thực (lỗi tìm kiếm: {exc})."
+
+    @staticmethod
+    def _extract_youtube_video_id(url: str) -> str | None:
+        parsed = urllib.parse.urlparse(url.strip())
+        host = (parsed.hostname or "").lower()
+        if host in {"youtu.be", "www.youtu.be"}:
+            vid = parsed.path.lstrip("/").split("/")[0]
+            return vid if re.match(r"^[\w-]{8,15}$", vid) else None
+        if "youtube.com" in host:
+            if parsed.path == "/watch":
+                qs = urllib.parse.parse_qs(parsed.query)
+                vid = (qs.get("v") or [""])[0]
+                return vid if re.match(r"^[\w-]{8,15}$", vid) else None
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 2 and parts[0] in {"shorts", "live", "embed", "v"}:
+                vid = parts[1]
+                return vid if re.match(r"^[\w-]{8,15}$", vid) else None
+        return None
+
+    @classmethod
+    def _extract_youtube_markdown(cls, url: str, video_id: str) -> str:
+        header_lines = [f"# Nguồn Video YouTube: https://youtu.be/{video_id}", f"- URL gốc: {url}"]
+        description = ""
+        chapters_lines: list[str] = []
+
+        # 1. Lấy tiêu đề, kênh, thời lượng, chương mục và mô tả qua yt-dlp
+        try:
+            import yt_dlp  # type: ignore
+
+            ydl_opts = {"quiet": True, "no_warnings": True, "skip_download": True}
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False) or {}
+            title = info.get("title")
+            uploader = info.get("uploader") or info.get("channel")
+            duration = info.get("duration")
+            if title:
+                header_lines[0] = f"# Video YouTube: {title}"
+            if uploader:
+                header_lines.append(f"- Kênh: {uploader}")
+            if duration:
+                mins, secs = divmod(int(duration), 60)
+                header_lines.append(f"- Thời lượng: {mins} phút {secs:02d} giây")
+            description = (info.get("description") or "").strip()
+            for ch in info.get("chapters") or []:
+                st = int(ch.get("start_time") or 0)
+                cm, cs = divmod(st, 60)
+                chapters_lines.append(f"- [{cm:02d}:{cs:02d}] {ch.get('title', '')}")
+        except Exception:
+            pass
+
+        # 2. Lấy toàn bộ phụ đề / lời thoại (ưu tiên Tiếng Việt -> Tiếng Anh -> ngôn ngữ gốc)
+        transcript_blocks: list[str] = []
+        transcript_lang = ""
+        try:
+            from youtube_transcript_api import YouTubeTranscriptApi  # type: ignore
+
+            yt_api = YouTubeTranscriptApi()
+            t_list = yt_api.list(video_id)
+            chosen = None
+            for pref in ("vi", "en"):
+                for item in t_list:
+                    if item.language_code == pref or item.language_code.startswith(pref + "-"):
+                        chosen = item
+                        break
+                if chosen is not None:
+                    break
+            if chosen is None:
+                for item in t_list:
+                    chosen = item
+                    break
+            if chosen is not None:
+                transcript_lang = f"{chosen.language} ({chosen.language_code})"
+                fetched = chosen.fetch()
+                bucket: list[str] = []
+                bucket_start = 0
+                for snippet in fetched:
+                    txt = getattr(snippet, "text", "") if not isinstance(snippet, dict) else snippet.get("text", "")
+                    st = float(
+                        getattr(snippet, "start", 0.0) if not isinstance(snippet, dict) else snippet.get("start", 0.0)
+                    )
+                    clean_txt = str(txt).replace("\n", " ").strip()
+                    if not clean_txt:
+                        continue
+                    if not bucket:
+                        bucket_start = int(st)
+                    bucket.append(clean_txt)
+                    # Gom mỗi đoạn khoảng ~35-45 giây để dễ đọc, không tốn token dòng lẻ
+                    if int(st) - bucket_start >= 40 or sum(len(x) for x in bucket) >= 360:
+                        mm, ss = divmod(bucket_start, 60)
+                        transcript_blocks.append(f"[{mm:02d}:{ss:02d}] " + " ".join(bucket))
+                        bucket = []
+                if bucket:
+                    mm, ss = divmod(bucket_start, 60)
+                    transcript_blocks.append(f"[{mm:02d}:{ss:02d}] " + " ".join(bucket))
+        except Exception:
+            pass
+
+        sections = ["\n".join(header_lines)]
+        if chapters_lines:
+            sections.append("## Mục lục / Chapters trong video\n" + "\n".join(chapters_lines))
+        if description:
+            sections.append("## Mô tả video\n" + description[:3500])
+        if transcript_blocks:
+            sections.append(f"## Toàn văn lời thoại / Phụ đề ({transcript_lang})\n" + "\n\n".join(transcript_blocks))
+
+        if len(sections) == 1 and not description and not transcript_blocks:
+            return ""
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _format_extracted_preview(full_md: str, dst: Path, source_label: str, max_chars: int = 13000) -> str:
+        total_lines = len(full_md.splitlines())
+        if len(full_md) <= max_chars:
+            return (
+                f"[Đã trích xuất đầy đủ nội dung từ {source_label} -> lưu tại {dst.name} ({total_lines} dòng)]\n\n"
+                f"{full_md}"
+            )
+        preview = full_md[:max_chars]
+        shown_lines = len(preview.splitlines())
+        return (
+            f"[Đã trích xuất {source_label} -> lưu tại {dst.name} (tổng {total_lines} dòng). "
+            f"Dưới đây là {shown_lines} dòng đầu; dùng `read_file(path='{dst.name}', start_line={shown_lines + 1})` nếu cần đọc phần còn lại]\n\n"
+            f"{preview}\n\n...[Còn tiếp trong {dst.name}]..."
+        )
+
+    def tool_convert_doc_to_md(self, source_path: str, output_md_name: str = "extracted_content.md") -> str:
+        safe_out_name = (output_md_name or "extracted_content.md").strip()
+        if not safe_out_name.lower().endswith(".md"):
+            safe_out_name += ".md"
+        dst = self.guardrails.assert_in_sandbox(safe_out_name)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        # Trường hợp 1: URL (hỗ trợ chuyên biệt cho YouTube + mọi trang web bài viết)
+        if source_path.strip().lower().startswith(("http://", "https://")):
+            url = source_path.strip()
+            yt_id = self._extract_youtube_video_id(url)
+            if yt_id:
+                yt_out = (
+                    f"youtube_{yt_id}.md"
+                    if safe_out_name == "extracted_content.md"
+                    else safe_out_name
+                )
+                dst = self.guardrails.assert_in_sandbox(yt_out)
+                yt_md = self._extract_youtube_markdown(url, yt_id)
+                if not yt_md.strip():
+                    return f"Không tìm thấy dữ liệu xác thực (video YouTube {yt_id} không có phụ đề hoặc bị khóa)."
+                dst.write_text(yt_md, encoding="utf-8")
+                return self._format_extracted_preview(yt_md, dst, f"YouTube ({yt_id})")
+
+            try:
+                resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+                resp.raise_for_status()
+                from bs4 import BeautifulSoup  # type: ignore
+                from markdownify import markdownify as md_conv  # type: ignore
+
+                soup = BeautifulSoup(resp.text, "html.parser")
+                for tag in soup(["script", "style", "noscript"]):
+                    tag.decompose()
+                body_md = md_conv(str(soup)).strip()
+                if not body_md:
+                    return "Không tìm thấy dữ liệu xác thực"
+                full_md = f"<!-- Nguồn gốc: {url} -->\n\n{body_md}"
+                dst.write_text(full_md, encoding="utf-8")
+                return self._format_extracted_preview(full_md, dst, url)
+            except Exception as exc:
+                return f"Không tìm thấy dữ liệu xác thực (không tải được {url}: {exc})"
+
+        # Trường hợp 2: Tệp cục bộ trong workspace/
+        src = self.guardrails.assert_readable_path(source_path)
+        try:
+            from markitdown import MarkItDown  # type: ignore
+
+            md = MarkItDown()
+            result = md.convert(str(src))
+            text = result.text_content or ""
+        except Exception:
+            if src.suffix.lower() == ".pdf":
+                from pypdf import PdfReader
+
+                reader = PdfReader(str(src))
+                pages = [f"## Trang {i + 1}\n\n{p.extract_text() or ''}" for i, p in enumerate(reader.pages)]
+                text = "\n\n".join(pages)
+            else:
+                text = src.read_text(encoding="utf-8", errors="replace")
+
+        if not text.strip():
+            return "Không tìm thấy dữ liệu xác thực"
+        full_doc_md = f"<!-- Nguồn tệp gốc: {src.name} -->\n\n{text}"
+        dst.write_text(full_doc_md, encoding="utf-8")
+        return self._format_extracted_preview(full_doc_md, dst, src.name)
+
+    def tool_write_handoff_brief(self, content: str, filename: str = "brief.md") -> str:
+        saved = self.handoff.write_raw_file(filename, content)
+        return f"Đã lưu tệp bàn giao tại: {saved}"
+
+    def tool_build_slides_from_json(
+        self,
+        json_path: str,
+        template_name: str = "default_template.pptx",
+        output_name: str = "presentation.pptx",
+    ) -> str:
+        """Đóng gói JSON slide thành bản thuyết trình .pptx 16:9 thiết kế hiện đại, rõ nét (không cấp Terminal)."""
+        from pptx import Presentation
+        from pptx.dml.color import RGBColor
+        from pptx.enum.shapes import MSO_SHAPE
+        from pptx.util import Inches, Pt
+
+        src_json = self.guardrails.assert_readable_path(json_path)
+        data = json.loads(src_json.read_text(encoding="utf-8"))
+
+        template_path = (self.guardrails.templates_root / template_name).resolve()
+        if not template_path.is_relative_to(self.guardrails.templates_root):
+            raise PermissionError("Template phải nằm trong workspace/templates/.")
+
+        prs = Presentation(str(template_path)) if template_path.exists() else Presentation()
+        prs.slide_width = Inches(13.333)
+        prs.slide_height = Inches(7.5)
+        blank_layout = prs.slide_layouts[6] if len(prs.slide_layouts) > 6 else prs.slide_layouts[-1]
+
+        navy_dark = RGBColor(20, 27, 36)
+        cobalt = RGBColor(27, 86, 214)
+        slate_bg = RGBColor(244, 246, 250)
+        card_white = RGBColor(255, 255, 255)
+        slate_muted = RGBColor(100, 116, 139)
+        white = RGBColor(255, 255, 255)
+        border_light = RGBColor(213, 220, 230)
+
+        slides_data = list(data.get("slides") or [])
+        total_content = len(slides_data)
+
+        # 1. Trang bìa (Cover Slide) nền Navy hiện đại
+        if data.get("title"):
+            cover = prs.slides.add_slide(blank_layout)
+            bg = cover.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), prs.slide_width, prs.slide_height)
+            bg.fill.solid()
+            bg.fill.fore_color.rgb = navy_dark
+            bg.line.fill.background()
+
+            bar = cover.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(1.0), Inches(2.25), Inches(1.1), Inches(0.08))
+            bar.fill.solid()
+            bar.fill.fore_color.rgb = cobalt
+            bar.line.fill.background()
+
+            tb = cover.shapes.add_textbox(Inches(1.0), Inches(2.55), Inches(11.2), Inches(2.2))
+            tf = tb.text_frame
+            tf.word_wrap = True
+            p_title = tf.paragraphs[0]
+            p_title.text = str(data["title"])
+            p_title.font.name = "Segoe UI"
+            p_title.font.size = Pt(38)
+            p_title.font.bold = True
+            p_title.font.color.rgb = white
+
+            if data.get("subtitle"):
+                p_sub = tf.add_paragraph()
+                p_sub.space_before = Pt(16)
+                p_sub.text = str(data["subtitle"])
+                p_sub.font.name = "Segoe UI"
+                p_sub.font.size = Pt(19)
+                p_sub.font.color.rgb = RGBColor(186, 200, 218)
+
+        # 2. Các trang nội dung (Content Slides)
+        for slide_idx, item in enumerate(slides_data, start=1):
+            slide = prs.slides.add_slide(blank_layout)
+            bg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), prs.slide_width, prs.slide_height)
+            bg.fill.solid()
+            bg.fill.fore_color.rgb = slate_bg
+            bg.line.fill.background()
+
+            top_bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(0), Inches(0), prs.slide_width, Inches(0.1))
+            top_bar.fill.solid()
+            top_bar.fill.fore_color.rgb = cobalt
+            top_bar.line.fill.background()
+
+            head_box = slide.shapes.add_textbox(Inches(0.85), Inches(0.5), Inches(11.6), Inches(0.95))
+            htf = head_box.text_frame
+            htf.word_wrap = True
+            hp = htf.paragraphs[0]
+            hp.text = str(item.get("title", ""))
+            hp.font.name = "Segoe UI"
+            hp.font.size = Pt(26)
+            hp.font.bold = True
+            hp.font.color.rgb = navy_dark
+
+            card = slide.shapes.add_shape(
+                MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.85), Inches(1.6), Inches(11.63), Inches(5.15)
+            )
+            card.fill.solid()
+            card.fill.fore_color.rgb = card_white
+            card.line.color.rgb = border_light
+            card.line.width = Pt(1)
+
+            body_box = slide.shapes.add_textbox(Inches(1.2), Inches(1.9), Inches(10.9), Inches(4.6))
+            btf = body_box.text_frame
+            btf.word_wrap = True
+            bullets = item.get("bullets") or []
+            for b_idx, bullet in enumerate(bullets):
+                bp = btf.paragraphs[0] if b_idx == 0 else btf.add_paragraph()
+                bp.text = f"▪  {bullet}"
+                bp.space_after = Pt(14)
+                bp.font.name = "Segoe UI"
+                bp.font.size = Pt(18)
+                bp.font.color.rgb = navy_dark
+
+            foot_box = slide.shapes.add_textbox(Inches(10.5), Inches(6.9), Inches(2.0), Inches(0.4))
+            fp = foot_box.text_frame.paragraphs[0]
+            fp.text = f"Trang {slide_idx} / {total_content}"
+            fp.font.name = "Segoe UI"
+            fp.font.size = Pt(11)
+            fp.font.color.rgb = slate_muted
+
+            if item.get("notes"):
+                slide.notes_slide.notes_text_frame.text = str(item["notes"])
+
+        if not output_name.lower().endswith(".pptx"):
+            output_name = f"{output_name}.pptx"
+        out_path = self.guardrails.assert_in_sandbox(output_name)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        prs.save(str(out_path))
+        rel = out_path.relative_to(self.guardrails.sandbox_root).as_posix()
+        return f"Đã xuất tệp thuyết trình .pptx thành công tại: {out_path} (tải trực tiếp: /api/sandbox/{rel})"
+
+    def tool_convert_marp_to_slides(
+        self,
+        md_path: str,
+        format: str | None = None,
+        output_format: str = "pdf",
+    ) -> str:
+        chosen_fmt = (format or output_format or "pdf").lower()
+        src_md = self.guardrails.assert_in_sandbox(md_path)
+        ext = "pptx" if chosen_fmt == "pptx" else "pdf"
+        out_path = src_md.with_suffix(f".{ext}")
+        env = self.guardrails.build_sanitized_env()
+        try:
+            proc = subprocess.run(
+                ["marp", str(src_md), f"--{ext}", "-o", str(out_path)],
+                cwd=str(self.guardrails.sandbox_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                return f"Lỗi marp-cli: {self.guardrails.truncate_terminal_output(proc.stderr)}"
+            return f"Đã xuất slide Marp tại: {out_path}"
+        except FileNotFoundError:
+            return "Không tìm thấy marp-cli trên máy. Hãy dùng tool build_slides_from_json để xuất .pptx."
+
+
+    def tool_search_knowledge_base(self, query: str, top_k: int = 4) -> str:
+        if self.rag is None:
+            return "Kho tri thức cá nhân (RAG) chưa được khởi tạo."
+        if not self.rag.list_documents():
+            return "Kho tri thức cá nhân hiện chưa có tài liệu nào."
+        limit = max(1, min(int(top_k or 4), 8))
+        ctx = self.rag.format_rag_context(query, top_k=limit)
+        return ctx if ctx else f"Không tìm thấy đoạn tri thức nào đủ độ tin cậy cho truy vấn: '{query}'."
+
+
+# Phân bổ công cụ tới cấp từng vai trò (tối đa 3-4 tool/agent, Mục 5.C)
+ROLE_TOOL_MATRIX: dict[str, list[str]] = {
+    "1A": ["read_file", "list_dir", "sys_info_readonly", "find_windows_app"],
+    "1B": ["find_windows_app", "web_search", "run_yellow_batch"],
+    "2A": ["read_file", "list_dir", "web_search", "search_knowledge_base"],
+    "2B": ["read_file", "write_sandbox_file", "git_auto_snapshot", "run_sandbox_python"],
+    "2C": ["read_file", "list_dir", "run_sandbox_pytest"],
+    "3A": ["web_search", "convert_doc_to_md", "read_file", "write_sandbox_file"],
+    "3B": ["read_file", "list_dir", "run_sandbox_python", "search_knowledge_base"],
+    "3C": ["read_file", "write_sandbox_file", "write_handoff_brief", "search_knowledge_base"],
+    "4A": ["read_file", "list_dir", "web_search", "convert_doc_to_md"],
+    "4B": ["write_sandbox_file", "build_slides_from_json", "convert_marp_to_slides", "search_knowledge_base"],
+}

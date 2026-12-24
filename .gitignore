@@ -1,0 +1,11 @@
+models/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+logs/
+workspace/sandbox/
+workspace/handoff/
+workspace/knowledge/
+workspace/conversations.json
+workspace/user_memory.json
