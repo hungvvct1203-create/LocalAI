@@ -38,20 +38,26 @@ class RoleAgent:
     ) -> None:
         self.role_id = role_id
         self.llm = llm_client
+        self.tool_registry = tool_registry
+        self._base_exclude_tools = set(exclude_tools or ())
         self.role_cfg = get_role_config(role_id, model_name=llm_client.model)
-        raw_schemas, raw_handlers = tool_registry.get_tools_for_role(role_id)
-        excluded = exclude_tools or set()
-        if excluded:
-            self.tool_schemas = [
-                s for s in raw_schemas if s.get("function", {}).get("name") not in excluded
-            ]
-            self.tool_handlers = {k: v for k, v in raw_handlers.items() if k not in excluded}
-        else:
-            self.tool_schemas = raw_schemas
-            self.tool_handlers = raw_handlers
+        self.tool_schemas, self.tool_handlers = self._resolve_tools(self._base_exclude_tools)
         # Static Prefix: cố định phần quy tắc bất biến & định nghĩa vai trò ở đầu system prompt
         # để Ollama tái sử dụng KV Cache giữa các lượt gọi.
         self.system_prompt = f"{ANTI_HALLUCINATION_RULES}\n\n{system_prompt.strip()}"
+
+    def _resolve_tools(
+        self,
+        excluded: set[str],
+    ) -> tuple[list[dict[str, Any]], dict[str, Callable[..., Any]]]:
+        raw_schemas, raw_handlers = self.tool_registry.get_tools_for_role(self.role_id)
+        if excluded:
+            schemas = [
+                s for s in raw_schemas if s.get("function", {}).get("name") not in excluded
+            ]
+            handlers = {k: v for k, v in raw_handlers.items() if k not in excluded}
+            return schemas, handlers
+        return raw_schemas, raw_handlers
 
     def run(
         self,
@@ -73,17 +79,9 @@ class RoleAgent:
         user_parts.append(task_prompt.strip())
         full_user_prompt = "\n\n".join(user_parts)
 
-        if exclude_tools:
-            schemas = [
-                s for s in self.tool_schemas
-                if s.get("function", {}).get("name") not in exclude_tools
-            ]
-            handlers = {
-                k: v for k, v in self.tool_handlers.items() if k not in exclude_tools
-            }
-        else:
-            schemas = self.tool_schemas
-            handlers = self.tool_handlers
+        # Tải động danh sách công cụ (để hot-reload MCP server từ config/mcp_servers.json có hiệu lực ngay)
+        combined_exclude = self._base_exclude_tools | set(exclude_tools or ())
+        schemas, handlers = self._resolve_tools(combined_exclude)
 
         effective_cfg = role_cfg_override or (
             with_thinking_override(self.role_cfg, deep_think, model_name=self.llm.model)

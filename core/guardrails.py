@@ -297,12 +297,17 @@ class PermissionGuardrails:
                     )
         return raw
 
-    def validate_browser_interaction(self, url: str, actions: list[dict]) -> None:
+    def validate_browser_interaction(
+        self,
+        url: str,
+        actions: list[dict],
+        resolve_dns: bool = True,
+    ) -> None:
         """Kiểm duyệt thao tác tương tác trên web (click/điền form):
         - Mức Đỏ: Cấm tuyệt đối vượt CAPTCHA hoặc thao tác thanh toán / nhập thẻ.
         - Mức Vàng: Bắt buộc hiện thẻ duyệt xác nhận trên Web UI trước khi chạy.
         """
-        safe_url = self.validate_browser_url(url, interactive=True)
+        safe_url = self.validate_browser_url(url, interactive=True, resolve_dns=resolve_dns)
         if not actions:
             raise ValueError("Danh sách thao tác tương tác trình duyệt trống.")
 
@@ -335,6 +340,108 @@ class PermissionGuardrails:
         )
         if not approved:
             raise UserCancelledError("Người dùng đã từ chối thao tác tương tác trình duyệt (Mức Vàng).")
+
+    # ------------------------------------------------------------------
+    # 2c. Khóa an toàn Plugin MCP (Stdio Server & Tool Call)
+    # ------------------------------------------------------------------
+    def _contains_sensitive_or_red_path(self, text: str) -> str | None:
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        lowered = raw.lower()
+        for pat in self._red_patterns:
+            if pat.search(raw):
+                return f"khớp mẫu lệnh Mức Đỏ ({pat.pattern})"
+        for blocked in self._red_path_prefixes:
+            b_norm = blocked.rstrip("/\\")
+            if re.search(rf"(?:^|[\s\"'=:,;]){re.escape(b_norm)}(?:[/\\]|$|[\s\"',;])", lowered):
+                return f"truy cập thư mục hệ thống Mức Đỏ ({blocked})"
+        for sensitive in self._sensitive_filenames:
+            if re.search(rf"(?:^|[/\\\s\"'=:,;]){re.escape(sensitive)}(?:$|[\s\"',;])", lowered):
+                return f"truy cập tệp nhạy cảm ({sensitive})"
+        return None
+
+    def validate_mcp_server_launch(
+        self,
+        server_name: str,
+        command: str,
+        args: list[str] | None = None,
+    ) -> None:
+        """Kiểm duyệt lệnh khởi chạy tiến trình MCP server cục bộ (chặn cứng Mức Đỏ & đường dẫn nhạy cảm)."""
+        full_cmd = " ".join([command.strip(), *(str(a) for a in (args or []))]).strip()
+        if not full_cmd:
+            raise PermissionError(f"MỨC ĐỎ — Lệnh khởi chạy MCP server '{server_name}' rỗng.")
+        if self.classify_command(full_cmd) == RiskLevel.RED:
+            self._audit_log("blocked_mcp_server_red", {"server": server_name, "command": full_cmd})
+            raise PermissionError(
+                f"MỨC ĐỎ — Cấm khởi chạy MCP server '{server_name}' vì lệnh nằm trong danh sách cấm: {full_cmd}"
+            )
+        for token in [command, *(str(a) for a in (args or []))]:
+            reason = self._contains_sensitive_or_red_path(token)
+            if reason:
+                self._audit_log("blocked_mcp_server_arg", {"server": server_name, "arg": token, "reason": reason})
+                raise PermissionError(
+                    f"MỨC ĐỎ — Cấm tham số MCP server '{server_name}' ({reason}): {token}"
+                )
+
+    def validate_mcp_tool_call(
+        self,
+        server_name: str,
+        tool_name: str,
+        arguments: dict | None = None,
+        risk_level: RiskLevel = RiskLevel.YELLOW,
+    ) -> None:
+        """Kiểm duyệt mọi lượt gọi công cụ MCP ra ngoài:
+        - Mức Đỏ: Chặn cứng nếu risk_level=RED hoặc tham số chứa lệnh/đường dẫn nhạy cảm.
+        - Mức Vàng: Bắt buộc xác nhận người dùng qua approval_callback (Web UI / CLI).
+        - Mức Xanh: Cho phép chạy tự động và ghi audit log.
+        """
+        args_dict = dict(arguments or {})
+        serialized = json.dumps(args_dict, ensure_ascii=False, sort_keys=True)
+
+        if risk_level == RiskLevel.RED:
+            self._audit_log(
+                "blocked_mcp_tool_red",
+                {"server": server_name, "tool": tool_name, "arguments": serialized[:300]},
+            )
+            raise PermissionError(
+                f"MỨC ĐỎ — Công cụ MCP '{server_name}.{tool_name}' bị cấm thực thi."
+            )
+
+        reason = self._contains_sensitive_or_red_path(serialized)
+        if reason:
+            self._audit_log(
+                "blocked_mcp_tool_red_args",
+                {"server": server_name, "tool": tool_name, "reason": reason, "arguments": serialized[:300]},
+            )
+            raise PermissionError(
+                f"MỨC ĐỎ — Tham số công cụ MCP '{server_name}.{tool_name}' bị chặn ({reason})."
+            )
+
+        if risk_level == RiskLevel.YELLOW:
+            preview = f"MCP [{server_name}] {tool_name}({serialized[:220]})"
+            approved = self.request_approval(
+                [preview],
+                context=f"Gọi công cụ MCP ngoài ({server_name})",
+            )
+            if not approved:
+                self._audit_log(
+                    "denied_mcp_tool_yellow",
+                    {"server": server_name, "tool": tool_name, "arguments": serialized[:300]},
+                )
+                raise UserCancelledError(
+                    f"Người dùng đã từ chối gọi công cụ MCP Mức Vàng: {server_name}.{tool_name}"
+                )
+
+        self._audit_log(
+            "allowed_mcp_tool",
+            {
+                "server": server_name,
+                "tool": tool_name,
+                "risk_level": risk_level.value,
+                "arguments": serialized[:300],
+            },
+        )
 
     # ------------------------------------------------------------------
     # 3. Tước biến môi trường nhạy cảm (Env Strip)

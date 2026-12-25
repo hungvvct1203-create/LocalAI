@@ -101,16 +101,34 @@ OLLAMA_NUM_CTX=24576
 
 ---
 
-## 5. Kiểm Thử Tự Động & Đánh Giá Hiệu Năng Thực Chiến
+## 5. Mở Rộng Plugin MCP & Trình Lập Lịch Định Kỳ An Toàn (Giai đoạn 5)
+
+### Cầu nối chuẩn MCP (`core/mcp_bridge.py` + `config/mcp_servers.json`)
+- Cắm thêm các MCP server cục bộ (SQLite, Git, Obsidian, Lịch...) bằng cách bật `"enabled": true` và khai báo lệnh trong `config/mcp_servers.json` mà **không cần sửa mã lõi `core/tools.py`**.
+- Mọi công cụ MCP gọi ra ngoài đều đi qua **Guardrails**: tước biến môi trường nhạy cảm (Env Strip), chặn cứng lệnh/đường dẫn Mức Đỏ (`.env`, `/etc`, `id_rsa`...), và yêu cầu xác nhận Mức Vàng với các thao tác ghi/xóa.
+- API kiểm tra & nạp nóng: `GET /api/mcp/servers` và `POST /api/mcp/reload`.
+
+### Trình lập lịch việc định kỳ an toàn (`core/scheduler.py` + `workspace/schedules.json`)
+- Hỗ trợ hẹn giờ theo `interval_minutes`, `daily_at` (`"HH:MM"`) hoặc biểu thức `cron` 5 trường (`"0 8 * * *"`).
+- **Chống tranh GPU**: mọi tác vụ định kỳ bắt buộc xếp hàng qua `Idle Queue`, chỉ chạy khi bạn không chat.
+- **Khóa cứng Mức Xanh**: tự động từ chối mọi lệnh Mức Vàng/Đỏ, chỉ đọc/tổng hợp và lưu sẵn báo cáo vào hội thoại `[Định kỳ] ...` (đánh dấu chưa đọc).
+- API quản lý: `GET /api/schedules` và `POST /api/schedules` (`add`, `toggle`, `delete`, `run_now`).
+
+---
+
+## 6. Kiểm Thử Tự Động & Bộ Benchmark Tổng Hợp 25 Bài
 
 ```bash
 cd /home/hungpc/Data/LocalAI
 
-# Chạy toàn bộ bộ kiểm thử tự động (bao gồm kiểm thử cô lập Bubblewrap & Mức Đỏ Linux)
+# Chạy toàn bộ bộ kiểm thử tự động (Bubblewrap, RAG v3, OCR, Playwright, MCP Bridge, Scheduler)
 .venv/bin/python -m pytest tests/test_system.py -v
 
-# Chạy benchmark thực chiến 10 tác vụ trên GPU thật và xuất báo cáo logs/eval_report.md
+# Chạy bộ benchmark thực chiến tổng hợp 25 bài trên Linux và xuất logs/eval_report.md
 .venv/bin/python tests/eval_real.py
+
+# Hoặc chạy lọc theo nhóm (ví dụ chỉ test OCR + Playwright)
+.venv/bin/python tests/eval_real.py --category ocr,browser
 
 # Kiểm tra trạng thái GPU & layer nạp trên VRAM
 nvidia-smi
@@ -119,7 +137,7 @@ curl -s http://127.0.0.1:11434/api/ps | python3 -m json.tool
 
 ---
 
-## 6. Xử Lý Sự Cố Thường Gặp
+## 7. Xử Lý Sự Cố Thường Gặp
 
 | Tình huống | Cách kiểm tra & khắc phục |
 | :--- | :--- |

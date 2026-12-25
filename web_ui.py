@@ -31,6 +31,7 @@ from core.guardrails import PermissionGuardrails, UserCancelledError
 from core.llm_client import StreamCancelledError, get_cloud_escalation_status
 from core.orchestrator import MultiAgentOrchestrator
 from core.process_lifecycle import ScopedProcessGuard
+from core.scheduler import BackgroundScheduler
 
 UI_DIR = PROJECT_ROOT / "ui"
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -142,13 +143,22 @@ class LocalAIWebApp:
             guardrails=self.guardrails,
             strict_brief=False,
         )
+        self.scheduler = BackgroundScheduler(
+            project_root=PROJECT_ROOT,
+            llm_client=self.orchestrator.llm,
+            conversations=self.orchestrator.conversations,
+        )
         self._chat_lock = threading.Lock()
         self._cancel_lock = threading.Lock()
         self._active_cancel_event: threading.Event | None = None
         self._warming_gpu = False
 
     def start_background_services(self) -> None:
-        """Nạp trước qwen3:14b lên GPU và đồng bộ thư mục workspace/knowledge ở luồng nền."""
+        """Nạp trước qwen3:14b lên GPU, đồng bộ thư mục workspace/knowledge và bật Trình lập lịch an toàn."""
+        try:
+            self.scheduler.start(poll_interval_sec=30.0)
+        except Exception:
+            pass
 
         def _warm_and_sync() -> None:
             try:
@@ -178,6 +188,19 @@ class LocalAIWebApp:
                 self._warming_gpu = False
 
         threading.Thread(target=_warm_and_sync, daemon=True).start()
+
+    def shutdown(self) -> None:
+        """Dừng gọn Trình lập lịch nền và các tiến trình MCP stdio khi tắt máy chủ."""
+        try:
+            self.scheduler.stop()
+        except Exception:
+            pass
+        try:
+            mcp_bridge = getattr(self.orchestrator.tools, "mcp_bridge", None)
+            if mcp_bridge is not None:
+                mcp_bridge.close_all()
+        except Exception:
+            pass
 
     def _register_cancel_event(self, ev: threading.Event) -> None:
         with self._cancel_lock:
@@ -803,6 +826,73 @@ def create_app(web_app: LocalAIWebApp | None = None) -> FastAPI:
         state.orchestrator.clear_history()
         return JSONResponse({"cleared": True})
 
+    @api.get("/api/mcp/servers")
+    async def api_mcp_servers() -> JSONResponse:
+        mcp_bridge = getattr(state.orchestrator.tools, "mcp_bridge", None)
+        if mcp_bridge is None:
+            return JSONResponse({"server_count": 0, "active_servers": 0, "total_tools": 0, "servers": []})
+        return JSONResponse(mcp_bridge.get_status())
+
+    @api.post("/api/mcp/reload")
+    async def api_mcp_reload() -> JSONResponse:
+        mcp_bridge = getattr(state.orchestrator.tools, "mcp_bridge", None)
+        if mcp_bridge is None:
+            return JSONResponse({"error": "MCPBridge chưa được khởi tạo"}, status_code=503)
+        status = await asyncio.to_thread(mcp_bridge.reload)
+        return JSONResponse(status)
+
+    @api.get("/api/schedules")
+    async def api_schedules_get() -> JSONResponse:
+        return JSONResponse(
+            {
+                "policy": "GREEN_ONLY_IDLE_QUEUE",
+                "jobs": state.scheduler.list_jobs(),
+            }
+        )
+
+    @api.post("/api/schedules")
+    async def api_schedules_post(request: Request) -> JSONResponse:
+        body, err = await _read_json_body(request)
+        if err is not None:
+            return err
+        assert body is not None
+        action = str(body.get("action") or "").strip().lower()
+        sched = state.scheduler
+        try:
+            if action == "add":
+                job = sched.add_job(
+                    name=str(body.get("name") or ""),
+                    task_type=str(body.get("task_type") or "prompt"),
+                    prompt=str(body.get("prompt") or ""),
+                    enabled=bool(body.get("enabled", True)),
+                    interval_minutes=body.get("interval_minutes"),
+                    daily_at=body.get("daily_at"),
+                    cron=body.get("cron"),
+                )
+                return JSONResponse({"job": job, "jobs": sched.list_jobs()})
+            if action == "toggle":
+                jid = str(body.get("id") or "")
+                enabled = body.get("enabled")
+                job = sched.toggle_job(jid, enabled=bool(enabled) if enabled is not None else None)
+                if job is None:
+                    return JSONResponse({"error": "Không tìm thấy tác vụ định kỳ"}, status_code=404)
+                return JSONResponse({"job": job, "jobs": sched.list_jobs()})
+            if action == "delete":
+                jid = str(body.get("id") or "")
+                ok = sched.remove_job(jid)
+                if not ok:
+                    return JSONResponse({"error": "Không tìm thấy tác vụ định kỳ"}, status_code=404)
+                return JSONResponse({"deleted": True, "jobs": sched.list_jobs()})
+            if action == "run_now":
+                jid = str(body.get("id") or "")
+                ok = sched.run_job_now(jid)
+                if not ok:
+                    return JSONResponse({"error": "Không tìm thấy tác vụ định kỳ"}, status_code=404)
+                return JSONResponse({"queued": True, "jobs": sched.list_jobs()})
+            return JSONResponse({"error": f"Hành động không hỗ trợ: {action}"}, status_code=400)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     return api
 
 
@@ -834,6 +924,7 @@ def run_server(host: str = "127.0.0.1", port: int = 7860, open_browser: bool = T
         print("\nĐang tắt máy chủ Web và giải phóng hoàn toàn tiến trình ngầm...")
     finally:
         web_app.cancel_active_chat()
+        web_app.shutdown()
         lifecycle.shutdown_all()
 
 

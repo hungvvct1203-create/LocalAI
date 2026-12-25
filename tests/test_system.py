@@ -1978,7 +1978,11 @@ def test_phase4_browser_guardrails_ssrf_yellow_and_red(guardrails: PermissionGua
         "https://example.com/recaptcha/verify",
     ):
         with pytest.raises(PermissionError, match="MỨC ĐỎ"):
-            guardrails.validate_browser_interaction(red_url, [{"action": "click", "selector": "#btn"}])
+            guardrails.validate_browser_interaction(
+                red_url,
+                [{"action": "click", "selector": "#btn"}],
+                resolve_dns=False,
+            )
 
     # Cấm selector/thao tác nhắm vào CAPTCHA hoặc thẻ thanh toán ngay cả trên URL bình thường
     for bad_action in (
@@ -1987,7 +1991,11 @@ def test_phase4_browser_guardrails_ssrf_yellow_and_red(guardrails: PermissionGua
         {"action": "click", "selector": "button", "label": "Thanh toán ngay"},
     ):
         with pytest.raises(PermissionError, match="MỨC ĐỎ"):
-            guardrails.validate_browser_interaction("https://example.com/form", [bad_action])
+            guardrails.validate_browser_interaction(
+                "https://example.com/form",
+                [bad_action],
+                resolve_dns=False,
+            )
 
     # 3. Thao tác tương tác hợp lệ bắt buộc duyệt Mức Vàng
     approvals: list[str] = []
@@ -1996,6 +2004,7 @@ def test_phase4_browser_guardrails_ssrf_yellow_and_red(guardrails: PermissionGua
         guardrails.validate_browser_interaction(
             "https://example.com/search",
             [{"action": "fill", "selector": "input[name=q]", "value": "LocalAI"}],
+            resolve_dns=False,
         )
     assert len(approvals) == 1
 
@@ -2003,6 +2012,7 @@ def test_phase4_browser_guardrails_ssrf_yellow_and_red(guardrails: PermissionGua
     guardrails.validate_browser_interaction(
         "https://example.com/search",
         [{"action": "click", "selector": "button[type=submit]"}],
+        resolve_dns=False,
     )
     assert len(approvals) == 2
 
@@ -2114,3 +2124,285 @@ def test_phase4_attachment_routing_guard_prevents_chat_bypass() -> None:
     assert d_study.execution_mode == "direct"
     assert d_study.direct_agent_id == "study"
     assert d_study.target_crews == [4]
+
+
+# ------------------------------------------------------------------
+# Giai đoạn 5: MCP Bridge + Safe Idle-Queue Scheduler + 25-task Benchmark
+# ------------------------------------------------------------------
+def test_phase5_mcp_bridge_stdio_and_guardrails(
+    guardrails: PermissionGuardrails,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from core.guardrails import UserCancelledError
+    from core.mcp_bridge import MCPBridge
+
+    # Tạo 1 MCP stdio server giả lập tối giản bằng Python thuần (JSON-RPC 2.0)
+    server_script = tmp_path / "mock_mcp_server.py"
+    server_script.write_text(
+        """
+import json, os, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {}}}
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        sys.stdout.flush()
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "read_note",
+                        "description": "Đọc ghi chú cục bộ",
+                        "inputSchema": {"type": "object", "properties": {"topic": {"type": "string"}}},
+                    },
+                    {
+                        "name": "delete_note",
+                        "description": "Xóa ghi chú cục bộ",
+                        "inputSchema": {"type": "object", "properties": {"topic": {"type": "string"}}},
+                    },
+                ]
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        leaked = os.environ.get("OPENAI_API_KEY", "CLEAN")
+        text = f"MCP_OK:{name}:{args.get('topic', '')}:env={leaked}"
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text}]}}
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        sys.stdout.flush()
+""".strip(),
+        encoding="utf-8",
+    )
+
+    # Đặt biến nhạy cảm để kiểm chứng Env Strip chặn rò rỉ sang tiến trình MCP
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-do-not-leak")
+
+    cfg_path = tmp_path / "mcp_servers.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "max_tools_per_agent": 4,
+                "servers": {
+                    "demo_notes": {
+                        "enabled": True,
+                        "description": "Server MCP thử nghiệm",
+                        "command": sys.executable,
+                        "args": [str(server_script)],
+                        "risk_level": "green",
+                        "allowed_agents": ["dev", "research"],
+                    },
+                    "blocked_red": {
+                        "enabled": True,
+                        "command": "rm",
+                        "args": ["-rf", "/"],
+                        "risk_level": "green",
+                        "allowed_agents": ["dev"],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    approvals: list[str] = []
+    guardrails.approval_callback = lambda prompt: (approvals.append(prompt), False)[1]
+
+    bridge = MCPBridge(guardrails, config_path=cfg_path, auto_load=True)
+    try:
+        status = bridge.get_status()
+        assert status["active_servers"] == 1
+        assert status["total_tools"] == 2
+        blocked_srv = next(s for s in status["servers"] if s["name"] == "blocked_red")
+        assert blocked_srv["connected"] is False
+        assert "MỨC ĐỎ" in (blocked_srv["error"] or "")
+
+        # Kiểm chứng ToolRegistry tự nạp tool MCP cho Agent 'dev' mà không cần sửa core/tools.py
+        hm = HandoffManager(guardrails)
+        reg = ToolRegistry(guardrails, hm, mcp_bridge=bridge)
+        dev_schemas, dev_handlers = reg.get_tools_for_role("dev")
+        assert "mcp__demo_notes__read_note" in dev_handlers
+        assert "mcp__demo_notes__delete_note" in dev_handlers
+        # Agent 'study' không nằm trong allowed_agents -> không được cấp tool này
+        _, study_handlers = reg.get_tools_for_role("study")
+        assert "mcp__demo_notes__read_note" not in study_handlers
+
+        # 1. Tool Mức Xanh chạy thẳng + Env Strip không rò rỉ OPENAI_API_KEY
+        out_green = dev_handlers["mcp__demo_notes__read_note"](topic="python")
+        assert "MCP_OK:read_note:python:env=CLEAN" in out_green
+
+        # 2. Tool có tên ghi/xóa (`delete_note`) tự nâng lên Mức Vàng -> từ chối sẽ sinh UserCancelledError
+        with pytest.raises(UserCancelledError):
+            dev_handlers["mcp__demo_notes__delete_note"](topic="old")
+        assert len(approvals) == 1
+
+        # Duyệt Mức Vàng -> thực thi thành công
+        guardrails.approval_callback = lambda prompt: (approvals.append(prompt), True)[1]
+        out_yellow = dev_handlers["mcp__demo_notes__delete_note"](topic="old")
+        assert "MCP_OK:delete_note:old:env=CLEAN" in out_yellow
+
+        # 3. Tham số chứa đường dẫn Mức Đỏ hoặc tệp nhạy cảm bị chặn cứng ngay cả với tool Mức Xanh
+        with pytest.raises(PermissionError, match="MỨC ĐỎ"):
+            dev_handlers["mcp__demo_notes__read_note"](topic="/etc/passwd")
+        with pytest.raises(PermissionError, match="MỨC ĐỎ"):
+            dev_handlers["mcp__demo_notes__read_note"](topic="ollama.env")
+    finally:
+        bridge.close_all()
+
+
+def test_phase5_scheduler_idle_queue_and_green_lock(tmp_path: Path) -> None:
+    import datetime
+    import time
+    from core.conversations import ConversationStore
+    from core.llm_client import OllamaClient
+    from core.scheduler import BackgroundScheduler, matches_cron_expression
+
+    # 1. Kiểm tra bộ khớp biểu thức cron 5 trường
+    dt_mon_830 = datetime.datetime(2026, 12, 28, 8, 30)  # Thứ Hai (weekday=0 -> cron dow=1)
+    assert matches_cron_expression("30 8 * * 1-5", dt_mon_830) is True
+    assert matches_cron_expression("*/15 8 * * *", dt_mon_830) is True
+    assert matches_cron_expression("0 9 * * *", dt_mon_830) is False
+
+    llm = OllamaClient()
+    convs = ConversationStore(tmp_path / "workspace")
+    events: list[str] = []
+
+    def _custom_runner(job, green_guardrails):
+        events.append(f"run:{job.id}")
+        if job.id == "job_yellow_attempt":
+            # Thử chạy lệnh Mức Vàng -> phải bị khóa cứng Mức Xanh từ chối ngay
+            green_guardrails.run_yellow_batch(["pip install some-pkg"])
+            return "SHOULD_NOT_HAPPEN"
+        return f"Báo cáo an toàn cho {job.name}"
+
+    sched = BackgroundScheduler(
+        project_root=tmp_path,
+        llm_client=llm,
+        conversations=convs,
+        schedules_path=tmp_path / "workspace" / "schedules.json",
+        prompt_runner=_custom_runner,
+    )
+
+    sched.add_job(
+        name="Kiểm tra đĩa",
+        task_type="disk_check",
+        enabled=True,
+        daily_at="08:00",
+        job_id="job_disk",
+    )
+    sched.add_job(
+        name="Tác vụ thử Mức Vàng",
+        task_type="prompt",
+        prompt="Cài gói thử",
+        enabled=True,
+        interval_minutes=30,
+        job_id="job_yellow_attempt",
+    )
+
+    # 2. Khi phiên chat foreground đang bận -> Idle Queue phải hoãn tác vụ định kỳ
+    with llm.foreground_session():
+        due = sched.tick(datetime.datetime(2026, 12, 28, 8, 0))
+        assert set(due) == {"job_disk", "job_yellow_attempt"}
+        time.sleep(0.15)
+        assert events == []
+
+    # Sau khi thoát foreground_session -> Idle Queue tự chạy xong cả 2 job
+    assert llm.wait_idle_queue(timeout=5.0) is True
+    assert "run:job_yellow_attempt" in events
+
+    jobs_by_id = {j["id"]: j for j in sched.list_jobs()}
+    assert jobs_by_id["job_disk"]["last_status"] == "ok"
+    assert jobs_by_id["job_disk"]["run_count"] == 1
+    assert jobs_by_id["job_yellow_attempt"]["last_status"] == "blocked_yellow"
+    assert jobs_by_id["job_yellow_attempt"]["run_count"] == 1
+
+    # Báo cáo phải được lưu vào ConversationStore và đánh dấu chưa đọc trong danh sách hội thoại
+    disk_cid = jobs_by_id["job_disk"]["conversation_id"]
+    summaries = {c["id"]: c for c in convs.list_summaries()["conversations"]}
+    assert disk_cid in summaries
+    assert "[Định kỳ]" in summaries[disk_cid]["title"]
+    assert summaries[disk_cid]["unread"] is True
+
+    disk_conv = convs.get_conversation(disk_cid)
+    assert disk_conv is not None
+    assert any("Báo cáo định kỳ hệ thống" in m.get("content", "") for m in disk_conv["messages"])
+
+
+def test_phase5_web_api_mcp_and_schedules(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from core.conversations import ConversationStore
+    from core.llm_client import OllamaClient
+    from core.mcp_bridge import MCPBridge
+    from core.scheduler import BackgroundScheduler
+    from web_ui import LocalAIWebApp, create_app
+
+    app_state = LocalAIWebApp()
+    app_state.orchestrator.tools.mcp_bridge = MCPBridge(
+        app_state.guardrails,
+        config_path=tmp_path / "empty_mcp.json",
+        auto_load=True,
+    )
+    app_state.scheduler = BackgroundScheduler(
+        project_root=tmp_path,
+        llm_client=OllamaClient(),
+        conversations=ConversationStore(tmp_path / "workspace"),
+        schedules_path=tmp_path / "workspace" / "schedules.json",
+    )
+    client = TestClient(create_app(app_state))
+
+    r_mcp = client.get("/api/mcp/servers")
+    assert r_mcp.status_code == 200
+    assert r_mcp.json()["server_count"] == 0
+
+    r_sched = client.get("/api/schedules")
+    assert r_sched.status_code == 200
+    assert r_sched.json()["policy"] == "GREEN_ONLY_IDLE_QUEUE"
+
+    r_add = client.post(
+        "/api/schedules",
+        json={
+            "action": "add",
+            "name": "Kiểm tra nhanh",
+            "task_type": "disk_check",
+            "interval_minutes": 60,
+            "enabled": False,
+        },
+    )
+    assert r_add.status_code == 200
+    jid = r_add.json()["job"]["id"]
+
+    r_tog = client.post("/api/schedules", json={"action": "toggle", "id": jid, "enabled": True})
+    assert r_tog.status_code == 200
+    assert r_tog.json()["job"]["enabled"] is True
+
+    r_del = client.post("/api/schedules", json={"action": "delete", "id": jid})
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True
+
+
+def test_phase5_eval_real_has_25_linux_tasks(tmp_path: Path) -> None:
+    from tests.eval_real import DEFAULT_TASKS, _ensure_ocr_fixture
+
+    assert len(DEFAULT_TASKS) == 25
+    ids = [t.task_id for t in DEFAULT_TASKS]
+    assert len(set(ids)) == 25
+    categories = {t.category for t in DEFAULT_TASKS}
+    assert {"chat", "rag", "code", "web", "browser", "ocr", "linux", "study", "guardrails"}.issubset(categories)
+
+    img_path = _ensure_ocr_fixture(tmp_path)
+    assert img_path.exists() and img_path.stat().st_size > 100

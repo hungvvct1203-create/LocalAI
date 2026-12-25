@@ -16,6 +16,7 @@ import requests
 from core.browser_tool import BrowserTool, looks_like_js_rendered_shell
 from core.guardrails import PermissionGuardrails, RiskLevel
 from core.handoff import HandoffManager
+from core.mcp_bridge import MCPBridge
 from core.rag import IMAGE_EXTENSIONS, LocalKnowledgeRAG, extract_pdf_text_with_ocr, ocr_image_file
 
 # Tối đa 7 tool/agent trong ma trận (Research có 6 tool thường dùng + write_handoff_brief chỉ bật khi chain)
@@ -44,11 +45,13 @@ class ToolRegistry:
         guardrails: PermissionGuardrails,
         handoff: HandoffManager,
         rag: LocalKnowledgeRAG | None = None,
+        mcp_bridge: MCPBridge | None = None,
     ) -> None:
         self.guardrails = guardrails
         self.handoff = handoff
         self.rag = rag
         self.browser = BrowserTool(guardrails)
+        self.mcp_bridge = mcp_bridge if mcp_bridge is not None else MCPBridge(guardrails, auto_load=True)
         self._schemas: dict[str, dict[str, Any]] = {}
         self._handlers: dict[str, Callable[..., Any]] = {}
         self._register_all_tools()
@@ -73,11 +76,24 @@ class ToolRegistry:
             )
         schemas = [self._schemas[n] for n in role_tool_names]
         handlers = {n: self._handlers[n] for n in role_tool_names}
+        if self.mcp_bridge is not None:
+            mcp_schemas, mcp_handlers = self.mcp_bridge.get_tools_for_role(canonical)
+            for sc in mcp_schemas:
+                tname = sc.get("function", {}).get("name")
+                if tname and tname not in handlers:
+                    schemas.append(sc)
+                    handlers[tname] = mcp_handlers[tname]
         return schemas, handlers
 
     def registered_tool_names(self) -> set[str]:
-        """Trả về tập tên toàn bộ công cụ đang đăng ký cho LLM."""
-        return set(self._schemas.keys())
+        """Trả về tập tên toàn bộ công cụ đang đăng ký cho LLM (gồm cả plugin MCP đang bật)."""
+        names = set(self._schemas.keys())
+        if self.mcp_bridge is not None:
+            for srv in self.mcp_bridge.get_status().get("servers", []):
+                for t in srv.get("tools", []):
+                    if t.get("name"):
+                        names.add(str(t["name"]))
+        return names
 
     # ------------------------------------------------------------------
     # Tool definitions (mọi thao tác đều đi qua Guardrails)

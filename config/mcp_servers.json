@@ -1,0 +1,53 @@
+{
+  "version": "1.0",
+  "max_tools_per_agent": 4,
+  "default_timeout_sec": 30,
+  "servers": {
+    "sqlite_sandbox": {
+      "enabled": false,
+      "description": "Truy vấn CSDL SQLite cục bộ trong workspace/sandbox (cần uvx mcp-server-sqlite)",
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db-path", "workspace/sandbox/local.db"],
+      "env": {},
+      "risk_level": "yellow",
+      "tool_risk_overrides": {
+        "read_query": "green",
+        "list_tables": "green",
+        "describe_table": "green"
+      },
+      "allowed_agents": ["dev", "research"],
+      "timeout_sec": 30
+    },
+    "git_local": {
+      "enabled": false,
+      "description": "Kiểm tra trạng thái & lịch sử Git cục bộ (cần uvx mcp-server-git)",
+      "command": "uvx",
+      "args": ["mcp-server-git", "--repository", "."],
+      "env": {},
+      "risk_level": "yellow",
+      "tool_risk_overrides": {
+        "git_status": "green",
+        "git_log": "green",
+        "git_diff": "green",
+        "git_show": "green"
+      },
+      "allowed_agents": ["dev", "sysadmin"],
+      "timeout_sec": 30
+    },
+    "obsidian_notes": {
+      "enabled": false,
+      "description": "Đọc/tìm kiếm ghi chú Obsidian hoặc thư mục tri thức cục bộ qua MCP",
+      "command": "npx",
+      "args": ["-y", "mcp-obsidian", "workspace/knowledge"],
+      "env": {},
+      "risk_level": "yellow",
+      "tool_risk_overrides": {
+        "list_notes": "green",
+        "read_note": "green",
+        "search_notes": "green"
+      },
+      "allowed_agents": ["study", "research"],
+      "timeout_sec": 30
+    }
+  }
+}

@@ -9,3 +9,4 @@ workspace/handoff/
 workspace/knowledge/
 workspace/conversations.json
 workspace/user_memory.json
+workspace/schedules.json
