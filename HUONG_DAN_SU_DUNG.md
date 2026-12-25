@@ -14,7 +14,7 @@ LocalAI vận hành theo kiến trúc **3 lớp** tối ưu tốc độ và an t
 2. **Lớp 2 — 4 Agent Chuyên Môn Tinh Gọn (`crews/`)**:
    - **Tổ 1 — SysAdmin (`crew1_sysadmin.py`)**: Khảo sát hệ thống Ubuntu Linux, tìm ứng dụng `.desktop` / Flatpak / Snap / PATH, mở app (`gio launch` / `gtk-launch`) và mở web (`nohup xdg-open ... </dev/null >/dev/null 2>&1 &`) tức thì < 1 giây.
    - **Tổ 2 — Dev (`crew2_dev.py`)**: Viết/sửa mã Python trong `workspace/sandbox/`, hiển thị chữ trực tiếp theo thời gian thực (streaming) và tự chạy `pytest` (0 ms LLM), tự động sửa lỗi tối đa 2 vòng nếu test fail.
-   - **Tổ 3 — Research (`crew3_research.py`)**: Tra cứu web, trích xuất phụ đề YouTube/URL/PDF, phân tích CSV/Excel bằng Python và lập báo cáo có trích dẫn nguồn.
+   - **Tổ 3 — Research (`crew3_research.py`)**: Tra cứu web, đọc trang web động JS/SPA & chụp ảnh trang web bằng **Playwright Chromium (`core/browser_tool.py`)**, bóc chữ từ ảnh chụp màn hình & PDF bản scan bằng **OCR CPU ONNX (0 MB VRAM)**, trích xuất phụ đề YouTube/URL/PDF, phân tích CSV/Excel bằng Python và lập báo cáo có trích dẫn nguồn.
    - **Tổ 4 — Study (`crew4_study.py`)**: Đọc tài liệu học tập, soạn ghi chú Markdown và tạo slide PowerPoint `.pptx` 16:9 (không có quyền Terminal).
 3. **Lớp 3 — Bộ Khóa An Toàn (`core/guardrails.py` & `config/guardrails_policy.yaml`)**:
    - **Mức Xanh (GREEN)**: Tự động chạy an toàn; mọi script Python Mức Xanh được cô lập cấp nhân Linux bằng **Bubblewrap (`bwrap`)** — tắt mạng ngầm (`--unshare-net`), che kín `/home/<user>` (`--tmpfs /home`), chỉ cho phép ghi trong `workspace/sandbox/`, đồng thời tước sạch biến môi trường chứa API key/token.
@@ -55,15 +55,23 @@ cd /home/hungpc/Data/LocalAI
 - **Công tắc `Think`**: Bật/tắt chế độ suy luận sâu của `qwen3:14b` ngay trên thanh nhập liệu (an toàn đa luồng, chỉ áp dụng cho lượt gửi hiện tại).
 - **Nút `Dừng`**: Ngắt kết nối stream tới Ollama và giải phóng GPU ngay lập tức.
 
-### 3.2. Kho Tri Thức Dài Hạn (Local Hybrid RAG — 0 MB VRAM)
-- Bấm **Kho tri thức (RAG)** ở thanh bên trái để nạp file PDF, DOCX, XLSX, CSV, Markdown hoặc mã nguồn vào `workspace/knowledge/`.
-- Tài liệu được nhúng vector đa ngôn ngữ bằng CPU (`intfloat/multilingual-e5-small`), không chiếm VRAM GPU, và tự động tra cứu khi bạn hỏi nội dung liên quan.
+### 3.2. Kho Tri Thức Dài Hạn (Local Hybrid RAG + OCR CPU — 0 MB VRAM)
+- Bấm **Kho tri thức (RAG)** ở thanh bên trái để nạp file PDF (kể cả **PDF bản scan/chụp ảnh**), ảnh chụp màn hình (`.png`, `.jpg`, `.webp`), DOCX, XLSX, CSV, Markdown hoặc mã nguồn vào `workspace/knowledge/`.
+- Tài liệu được nhúng vector đa ngôn ngữ bằng CPU (`intfloat/multilingual-e5-small`) và tự động nhận diện chữ trên ảnh / PDF bản scan bằng **RapidOCR ONNX + pypdfium2** trên CPU (**0 MB VRAM GPU**, giữ nguyên `OLLAMA_MAX_LOADED_MODELS=1` cho `qwen3:14b`).
 
-### 3.3. Kinh Nghiệm Tự Học & Hộp Cát (`workspace/sandbox/`)
-- Mở **Kinh nghiệm & Hộp cát** để xem/sửa các quy tắc AI đã tự rút kinh nghiệm khi bạn góp ý, cập nhật hồ sơ cá nhân, hoặc tải trực tiếp các tệp AI tạo ra (`.py`, `.md`, `.pptx`, biểu đồ `.png`) trong `workspace/sandbox/`.
+### 3.3. Đôi Mắt OCR (Kéo-thả / Dán Ảnh) & Đôi Tay Trình Duyệt JS (Playwright)
+- **Đọc ảnh chụp màn hình ngay trong khung chat**: Kéo-thả ảnh (lỗi code, hóa đơn, bảng số liệu) vào khung chat hoặc bấm `Ctrl+V` để dán ảnh chụp màn hình trực tiếp. Giao diện Web hiển thị **ảnh xem trước (preview)** ngay trên thanh đính kèm và bên trong bong bóng tin nhắn của bạn; hệ thống tự chạy OCR CPU (0 MB VRAM) bóc chữ cho `qwen3:14b` phân tích.
+- **Đọc trang web động JS/SPA & chụp màn hình**: Khi bạn gửi link trang web hiện đại dùng JavaScript hoặc yêu cầu *"chụp ảnh trang web..."*, Tổ Research sử dụng Playwright Chromium (`browse_web`) để đọc nội dung đã render JS và lưu ảnh PNG vào `workspace/sandbox/` hiển thị ngay trong khung chat.
+- **Khóa an toàn Guardrails cho Trình duyệt**:
+  - **Mức Xanh (Đọc & Chụp màn hình)**: Tự động chặn tuyệt đối SSRF (IP nội bộ `127.0.0.1`, `192.168.x.x`, `10.x.x.x`, `169.254.169.254`, `::1`, `localhost`, `file://`, kể cả redirect ngầm).
+  - **Mức Vàng (Tương tác click/điền form)**: Bắt buộc hiện thẻ duyệt xác nhận nguyên văn trên Web UI trước khi thực hiện.
+  - **Mức Đỏ (Cấm cứng)**: Cấm tuyệt đối vượt CAPTCHA (`reCAPTCHA`, `hCaptcha`, `Cloudflare Turnstile`) và thao tác trên trang thanh toán / thẻ ngân hàng.
+
+### 3.4. Kinh Nghiệm Tự Học & Hộp Cát (`workspace/sandbox/`)
+- Mở **Kinh nghiệm & Hộp cát** để xem/sửa các quy tắc AI đã tự rút kinh nghiệm khi bạn góp ý, cập nhật hồ sơ cá nhân, hoặc tải trực tiếp các tệp AI tạo ra (`.py`, `.md`, `.pptx`, biểu đồ `.png`, ảnh chụp web `.png`) trong `workspace/sandbox/`.
 - Kéo-thả trực tiếp tệp vào khung chat để đính kèm nhanh vào cuộc trò chuyện hiện tại.
 
-### 3.4. Phím Tắt Giao Diện Web
+### 3.5. Phím Tắt Giao Diện Web
 - `Enter`: Gửi tin nhắn (`Shift+Enter` để xuống dòng).
 - `Ctrl+K`: Tìm kiếm hội thoại ở thanh bên.
 - `Alt+Shift+P`: Ghim / Bỏ ghim hội thoại.

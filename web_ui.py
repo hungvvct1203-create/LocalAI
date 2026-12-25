@@ -374,10 +374,12 @@ class LocalAIWebApp:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         rel = target.relative_to(self.guardrails.sandbox_root).as_posix()
+        is_image = target.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"}
         return {
             "name": target.name,
             "rel_path": rel,
             "size_kb": round(len(data) / 1024, 1),
+            "is_image": is_image,
         }
 
     def get_system_snapshot(self) -> dict[str, Any]:

@@ -43,6 +43,132 @@ DEFAULT_MIN_DENSE_SCORE = 0.78
 DEFAULT_MIN_RERANK_PROB = 0.30
 
 _CODE_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".cs", ".go", ".rs", ".cpp", ".c", ".h"}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+_OCR_LOCK = threading.Lock()
+_OCR_ENGINE: Any = None
+_OCR_MIN_TEXT_CHARS_PER_PAGE = 30
+_OCR_MAX_PDF_PAGES = 30
+
+
+def _get_ocr_engine() -> Any:
+    """Khởi tạo lazy RapidOCR chạy 100% CPU ONNX Runtime (0 MB VRAM GPU)."""
+    global _OCR_ENGINE
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
+    with _OCR_LOCK:
+        if _OCR_ENGINE is not None:
+            return _OCR_ENGINE
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+            _OCR_ENGINE = RapidOCR()
+            return _OCR_ENGINE
+        except Exception as exc:
+            logger.warning("Không thể khởi tạo RapidOCR (CPU ONNX): %s", exc)
+            return None
+
+
+def _run_ocr_on_array(img_array: np.ndarray) -> str:
+    """Bóc tách văn bản từ mảng ảnh RGB bằng RapidOCR trên CPU."""
+    engine = _get_ocr_engine()
+    if engine is None:
+        return ""
+    try:
+        result, _elapse = engine(img_array)
+        if not result:
+            return ""
+        lines: list[str] = []
+        for item in result:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                txt = str(item[1]).strip()
+                if txt:
+                    lines.append(txt)
+        return "\n".join(lines).strip()
+    except Exception as exc:
+        logger.warning("Lỗi chạy RapidOCR trên ảnh: %s", exc)
+        return ""
+
+
+def ocr_image_file(file_path: Path) -> str:
+    """Đọc ảnh (PNG/JPG/WEBP/BMP/TIFF) và bóc chữ trên CPU bằng Pillow + RapidOCR (0 MB VRAM)."""
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(file_path) as img:
+            rgb = img.convert("RGB")
+            arr = np.asarray(rgb)
+        return _run_ocr_on_array(arr)
+    except Exception as exc:
+        logger.warning("Không thể OCR tệp ảnh %s: %s", file_path.name, exc)
+        return ""
+
+
+def extract_pdf_text_with_ocr(
+    file_path: Path,
+    min_chars_per_page: int = _OCR_MIN_TEXT_CHARS_PER_PAGE,
+    max_ocr_pages: int = _OCR_MAX_PDF_PAGES,
+    render_scale: float = 2.0,
+) -> str:
+    """Đọc PDF: ưu tiên bóc chữ trực tiếp qua pypdf; các trang scan/ít chữ tự động OCR bằng pypdfium2 + RapidOCR (CPU, 0 MB VRAM)."""
+    page_texts: dict[int, str] = {}
+    scanned_indices: list[int] = []
+    total_pages = 0
+
+    try:
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(file_path))
+        total_pages = len(reader.pages)
+        for idx, page in enumerate(reader.pages):
+            txt = (page.extract_text() or "").strip()
+            if len(txt) >= min_chars_per_page:
+                page_texts[idx] = txt
+            else:
+                if txt:
+                    page_texts[idx] = txt
+                scanned_indices.append(idx)
+    except Exception as exc:
+        logger.warning("pypdf đọc %s thất bại (%s), chuyển sang OCR toàn bộ bằng pypdfium2.", file_path.name, exc)
+        scanned_indices = []
+
+    # Nếu pypdf không đọc được tổng số trang hoặc có trang scan cần OCR
+    if total_pages == 0 or scanned_indices:
+        try:
+            import pypdfium2 as pdfium  # type: ignore
+
+            pdf_doc = pdfium.PdfDocument(str(file_path))
+            try:
+                doc_len = len(pdf_doc)
+                if total_pages == 0:
+                    total_pages = doc_len
+                    scanned_indices = list(range(doc_len))
+                for idx in scanned_indices[:max_ocr_pages]:
+                    if idx < 0 or idx >= doc_len:
+                        continue
+                    page = pdf_doc[idx]
+                    bitmap = page.render(scale=render_scale)
+                    pil_img = bitmap.to_pil().convert("RGB")
+                    ocr_txt = _run_ocr_on_array(np.asarray(pil_img))
+                    if ocr_txt:
+                        prev = page_texts.get(idx, "").strip()
+                        if len(ocr_txt) > len(prev):
+                            page_texts[idx] = f"{ocr_txt}"
+            finally:
+                pdf_doc.close()
+        except Exception as exc:
+            logger.warning("Không thể OCR PDF %s bằng pypdfium2: %s", file_path.name, exc)
+
+    if not page_texts:
+        return ""
+
+    sections: list[str] = []
+    for idx in sorted(page_texts.keys()):
+        txt = page_texts[idx].strip()
+        if not txt:
+            continue
+        tag = " (OCR)" if idx in scanned_indices else ""
+        sections.append(f"## Trang {idx + 1}{tag}\n{txt}")
+    return "\n\n".join(sections)
 _WORD_RE = re.compile(r"[\wÀ-ỹ]{2,}", re.UNICODE)
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _CODE_BLOCK_START_RE = re.compile(
@@ -758,20 +884,16 @@ class LocalKnowledgeRAG:
             except Exception:
                 pass
 
-        if ext == ".pdf":
-            try:
-                from pypdf import PdfReader
+        if ext in IMAGE_EXTENSIONS:
+            ocr_text = ocr_image_file(file_path)
+            if ocr_text:
+                return f"# Nội dung ảnh (OCR CPU — 0 MB VRAM): {file_path.name}\n\n{ocr_text}"
+            return ""
 
-                reader = PdfReader(str(file_path))
-                pages = []
-                for i, page in enumerate(reader.pages):
-                    txt = (page.extract_text() or "").strip()
-                    if txt:
-                        pages.append(f"## Trang {i + 1}\n{txt}")
-                if pages:
-                    return "\n\n".join(pages)
-            except Exception:
-                pass
+        if ext == ".pdf":
+            pdf_text = extract_pdf_text_with_ocr(file_path)
+            if pdf_text:
+                return pdf_text
 
         try:
             from markitdown import MarkItDown  # type: ignore

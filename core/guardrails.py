@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import datetime
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import urllib.parse
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -99,6 +102,19 @@ class PermissionGuardrails:
         self._external_api_indicators = [
             ind.lower()
             for ind in self.policy.get("yellow_level", {}).get("external_api_indicators", [])
+        ]
+        browser_cfg = self.policy.get("browser_security", {})
+        self._browser_allowed_schemes = {
+            s.lower() for s in browser_cfg.get("allowed_schemes", ["http", "https"])
+        }
+        self._browser_blocked_hosts = {
+            h.lower() for h in browser_cfg.get("blocked_hosts", ["localhost", "localhost.localdomain"])
+        }
+        self._browser_blocked_url_patterns = [
+            re.compile(p) for p in browser_cfg.get("blocked_url_patterns", [])
+        ]
+        self._browser_blocked_interaction_patterns = [
+            re.compile(p) for p in browser_cfg.get("blocked_interaction_patterns", [])
         ]
         self._bwrap_usable: bool | None = None
 
@@ -197,6 +213,128 @@ class PermissionGuardrails:
         """Phát hiện script Python có gọi API ghi ra ngoài (Telegram, Google Sheets, SMTP, Webhook...)."""
         lowered = code_text.lower()
         return [ind for ind in self._external_api_indicators if ind in lowered]
+
+    # ------------------------------------------------------------------
+    # 2b. Khóa an toàn Trình duyệt Playwright (SSRF + CAPTCHA/Payment + Mức Vàng)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_unsafe_ip(ip_str: str) -> bool:
+        try:
+            ip_obj = ipaddress.ip_address(ip_str.strip("[]"))
+        except ValueError:
+            return False
+        return (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+
+    def validate_browser_url(self, url: str, interactive: bool = False, resolve_dns: bool = True) -> str:
+        """Kiểm duyệt URL trình duyệt:
+        - Mức Đỏ (chặn cứng): scheme ngoài http/https (`file://`, `javascript:`, ...),
+          IP nội bộ / loopback / link-local (`127.0.0.1`, `192.168.x.x`, `10.x.x.x`, `169.254.x.x`, `::1`),
+          host nội bộ (`localhost`, `*.local`, `*.internal`), và trang CAPTCHA / thanh toán.
+        - Đọc & chụp màn hình URL công khai hợp lệ -> Mức Xanh.
+        """
+        raw = (url or "").strip()
+        if not raw:
+            raise PermissionError("MỨC ĐỎ — URL trống không hợp lệ.")
+        parsed = urllib.parse.urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in self._browser_allowed_schemes:
+            self._audit_log("blocked_browser_scheme", {"url": raw, "scheme": scheme})
+            raise PermissionError(
+                f"MỨC ĐỎ — Chặn giao thức trình duyệt không an toàn '{scheme}://' (chỉ cho phép http/https)."
+            )
+
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            raise PermissionError(f"MỨC ĐỎ — URL không có tên miền hợp lệ: {raw}")
+
+        if (
+            host in self._browser_blocked_hosts
+            or host.endswith(".local")
+            or host.endswith(".internal")
+            or host.endswith(".localhost")
+        ):
+            self._audit_log("blocked_browser_ssrf", {"url": raw, "host": host})
+            raise PermissionError(
+                f"MỨC ĐỎ — Chặn SSRF: Không được phép truy cập địa chỉ nội bộ '{host}'."
+            )
+
+        # Kiểm tra IP trực tiếp (IPv4 / IPv6)
+        if self._is_unsafe_ip(host):
+            self._audit_log("blocked_browser_ssrf", {"url": raw, "ip": host})
+            raise PermissionError(
+                f"MỨC ĐỎ — Chặn SSRF: Không được phép truy cập IP nội bộ/loopback '{host}'."
+            )
+
+        # Phân giải DNS để chặn tên miền trỏ về IP nội bộ (chống DNS rebinding)
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), type=socket.SOCK_STREAM)
+                for info in infos:
+                    ip_addr = info[4][0]
+                    if self._is_unsafe_ip(ip_addr):
+                        self._audit_log("blocked_browser_ssrf_dns", {"url": raw, "host": host, "resolved_ip": ip_addr})
+                        raise PermissionError(
+                            f"MỨC ĐỎ — Chặn SSRF: Tên miền '{host}' trỏ về IP nội bộ '{ip_addr}'."
+                        )
+            except socket.gaierror:
+                # Nếu không phân giải được (vd: chạy offline / mock test) thì không chặn nhầm ở bước DNS
+                pass
+
+        # Cấm tuyệt đối trang CAPTCHA hoặc trang thanh toán khi tương tác (và cảnh báo chặn URL thanh toán/CAPTCHA)
+        if interactive:
+            for pat in self._browser_blocked_url_patterns:
+                if pat.search(raw):
+                    self._audit_log("blocked_browser_red_url", {"url": raw})
+                    raise PermissionError(
+                        f"MỨC ĐỎ — Cấm tuyệt đối tương tác trên trang CAPTCHA hoặc trang thanh toán: {raw}"
+                    )
+        return raw
+
+    def validate_browser_interaction(self, url: str, actions: list[dict]) -> None:
+        """Kiểm duyệt thao tác tương tác trên web (click/điền form):
+        - Mức Đỏ: Cấm tuyệt đối vượt CAPTCHA hoặc thao tác thanh toán / nhập thẻ.
+        - Mức Vàng: Bắt buộc hiện thẻ duyệt xác nhận trên Web UI trước khi chạy.
+        """
+        safe_url = self.validate_browser_url(url, interactive=True)
+        if not actions:
+            raise ValueError("Danh sách thao tác tương tác trình duyệt trống.")
+
+        preview_lines: list[str] = [f"Trình duyệt tương tác tại: {safe_url}"]
+        for idx, act in enumerate(actions, start=1):
+            action_type = str(act.get("action") or act.get("type") or "").strip().lower()
+            selector = str(act.get("selector") or "").strip()
+            value = str(act.get("value") or act.get("text") or "").strip()
+            label = str(act.get("label") or "").strip()
+
+            combined = f"{action_type} {selector} {value} {label}"
+            for pat in self._browser_blocked_interaction_patterns:
+                if pat.search(combined):
+                    self._audit_log(
+                        "blocked_browser_red_action",
+                        {"url": safe_url, "action": act},
+                    )
+                    raise PermissionError(
+                        f"MỨC ĐỎ — Cấm tuyệt đối thao tác vượt CAPTCHA hoặc thanh toán: {selector or label or action_type}"
+                    )
+
+            detail = f"[{action_type}] selector='{selector}'"
+            if value:
+                detail += f" value='{value[:80]}'"
+            preview_lines.append(f"Bước {idx}: {detail}")
+
+        approved = self.request_approval(
+            preview_lines,
+            context="Thao tác tương tác Trình duyệt Playwright (Mức Vàng)",
+        )
+        if not approved:
+            raise UserCancelledError("Người dùng đã từ chối thao tác tương tác trình duyệt (Mức Vàng).")
 
     # ------------------------------------------------------------------
     # 3. Tước biến môi trường nhạy cảm (Env Strip)

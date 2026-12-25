@@ -13,11 +13,13 @@ from typing import Any, Callable
 
 import requests
 
+from core.browser_tool import BrowserTool, looks_like_js_rendered_shell
 from core.guardrails import PermissionGuardrails, RiskLevel
 from core.handoff import HandoffManager
-from core.rag import LocalKnowledgeRAG
+from core.rag import IMAGE_EXTENSIONS, LocalKnowledgeRAG, extract_pdf_text_with_ocr, ocr_image_file
 
-MAX_TOOLS_PER_AGENT = 6
+# Tối đa 7 tool/agent trong ma trận (Research có 6 tool thường dùng + write_handoff_brief chỉ bật khi chain)
+MAX_TOOLS_PER_AGENT = 7
 
 # Bí danh tương thích ngược cho các mã vai trò cũ (1A..4B) -> 4 Agent đơn tinh gọn
 LEGACY_ROLE_TOOL_ALIASES: dict[str, str] = {
@@ -46,6 +48,7 @@ class ToolRegistry:
         self.guardrails = guardrails
         self.handoff = handoff
         self.rag = rag
+        self.browser = BrowserTool(guardrails)
         self._schemas: dict[str, dict[str, Any]] = {}
         self._handlers: dict[str, Callable[..., Any]] = {}
         self._register_all_tools()
@@ -215,15 +218,17 @@ class ToolRegistry:
         self._register(
             name="convert_doc_to_md",
             description=(
-                "Trích xuất trực tiếp nội dung từ link YouTube (lấy tiêu đề, mô tả, toàn bộ lời thoại/phụ đề), "
-                "link trang web http(s)://, hoặc tệp tài liệu (PDF/DOCX/HTML) trong workspace/ sang Markdown sạch."
+                "Trích xuất trực tiếp nội dung từ link YouTube (tiêu đề, mô tả, toàn bộ phụ đề), "
+                "link trang web http(s):// (tự fallback Playwright nếu là trang JS/SPA), "
+                "ảnh chụp màn hình/hóa đơn (PNG/JPG/WEBP qua OCR CPU 0 MB VRAM), "
+                "hoặc tệp tài liệu (PDF chữ & PDF bản scan tự OCR, DOCX, HTML) trong workspace/ sang Markdown sạch."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "source_path": {
                         "type": "string",
-                        "description": "Link YouTube, URL http(s):// hoặc đường dẫn tệp trong workspace/",
+                        "description": "Link YouTube, URL http(s):// hoặc đường dẫn tệp (PDF/ảnh/DOCX) trong workspace/",
                     },
                     "output_md_name": {
                         "type": "string",
@@ -234,6 +239,38 @@ class ToolRegistry:
                 "required": ["source_path"],
             },
             handler=self.tool_convert_doc_to_md,
+        )
+
+        self._register(
+            name="browse_web",
+            description=(
+                "Mở trang web động (JavaScript/SPA) bằng trình duyệt Playwright Chromium headless: "
+                "đọc nội dung đã render JS (`mode='read'`), chụp ảnh trang web lưu vào workspace/sandbox/ (`mode='screenshot'` hoặc `'read_and_screenshot'`), "
+                "hoặc tương tác click/điền form (`mode='interact'` — bắt buộc hiện thẻ duyệt Mức Vàng, tự chặn SSRF, CAPTCHA và trang thanh toán)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Địa chỉ http:// hoặc https:// công khai"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["read", "screenshot", "read_and_screenshot", "interact"],
+                        "default": "read",
+                    },
+                    "screenshot_name": {
+                        "type": "string",
+                        "description": "Tên tệp ảnh PNG lưu trong sandbox/ (tùy chọn, ví dụ: 'trang_chu.png')",
+                    },
+                    "full_page": {"type": "boolean", "default": False},
+                    "actions": {
+                        "type": "array",
+                        "description": "Danh sách thao tác cho mode='interact': [{action: 'click'|'fill'|'press'|'select', selector: '...', value: '...'}]",
+                        "items": {"type": "object"},
+                    },
+                },
+                "required": ["url"],
+            },
+            handler=self.tool_browse_web,
         )
 
         self._register(
@@ -306,6 +343,12 @@ class ToolRegistry:
         end_line: int | None = None,
         keyword: str | None = None,
     ) -> str:
+        resolved = self.guardrails.assert_readable_path(path)
+        if resolved.exists() and resolved.is_file() and resolved.suffix.lower() in IMAGE_EXTENSIONS:
+            ocr_text = ocr_image_file(resolved)
+            if not ocr_text:
+                return f"[OCR CPU — 0 MB VRAM] Không nhận diện được văn bản trong ảnh {resolved.name}."
+            return f"[Nội dung bóc chữ OCR CPU (0 MB VRAM) từ ảnh {resolved.name}]:\n\n{ocr_text}"
         return self.guardrails.read_file_paginated(
             path,
             start_line=start_line,
@@ -829,6 +872,8 @@ class ToolRegistry:
                 dst.write_text(yt_md, encoding="utf-8")
                 return self._format_extracted_preview(yt_md, dst, f"YouTube ({yt_id})")
 
+            # Kiểm tra SSRF trước khi tải URL
+            self.guardrails.validate_browser_url(url, interactive=False)
             try:
                 resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
                 resp.raise_for_status()
@@ -839,30 +884,55 @@ class ToolRegistry:
                 for tag in soup(["script", "style", "noscript"]):
                     tag.decompose()
                 body_md = md_conv(str(soup)).strip()
+                if not body_md or looks_like_js_rendered_shell(resp.text, body_md):
+                    # Tự động chuyển sang Playwright Chromium cho trang SPA/JS
+                    b_res = self.browser.browse_url(url, mode="read", output_md_name=safe_out_name)
+                    b_md = b_res.get("markdown", "")
+                    if b_md.strip():
+                        b_dst = b_res.get("md_path") or dst
+                        return self._format_extracted_preview(b_md, b_dst, f"{url} (Playwright JS)")
                 if not body_md:
                     return "Không tìm thấy dữ liệu xác thực"
                 full_md = f"<!-- Nguồn gốc: {url} -->\n\n{body_md}"
                 dst.write_text(full_md, encoding="utf-8")
                 return self._format_extracted_preview(full_md, dst, url)
+            except PermissionError:
+                raise
             except Exception as exc:
+                # Thử dự phòng bằng Playwright nếu requests bị chặn (403/JS challenge)
+                try:
+                    b_res = self.browser.browse_url(url, mode="read", output_md_name=safe_out_name)
+                    b_md = b_res.get("markdown", "")
+                    if b_md.strip():
+                        b_dst = b_res.get("md_path") or dst
+                        return self._format_extracted_preview(b_md, b_dst, f"{url} (Playwright JS)")
+                except PermissionError:
+                    raise
+                except Exception:
+                    pass
                 return f"Không tìm thấy dữ liệu xác thực (không tải được {url}: {exc})"
 
-        # Trường hợp 2: Tệp cục bộ trong workspace/
+        # Trường hợp 2: Tệp cục bộ trong workspace/ (hỗ trợ ảnh OCR & PDF bản scan OCR CPU 0 MB VRAM)
         src = self.guardrails.assert_readable_path(source_path)
-        try:
-            from markitdown import MarkItDown  # type: ignore
+        ext = src.suffix.lower()
+        if ext in IMAGE_EXTENSIONS:
+            text = ocr_image_file(src)
+            if not text.strip():
+                return f"Không nhận diện được văn bản trong ảnh {src.name} (OCR CPU)."
+            full_doc_md = f"<!-- Nguồn ảnh (OCR CPU — 0 MB VRAM): {src.name} -->\n\n{text}"
+            dst.write_text(full_doc_md, encoding="utf-8")
+            return self._format_extracted_preview(full_doc_md, dst, f"Ảnh OCR ({src.name})")
 
-            md = MarkItDown()
-            result = md.convert(str(src))
-            text = result.text_content or ""
-        except Exception:
-            if src.suffix.lower() == ".pdf":
-                from pypdf import PdfReader
+        if ext == ".pdf":
+            text = extract_pdf_text_with_ocr(src)
+        else:
+            try:
+                from markitdown import MarkItDown  # type: ignore
 
-                reader = PdfReader(str(src))
-                pages = [f"## Trang {i + 1}\n\n{p.extract_text() or ''}" for i, p in enumerate(reader.pages)]
-                text = "\n\n".join(pages)
-            else:
+                md = MarkItDown()
+                result = md.convert(str(src))
+                text = result.text_content or ""
+            except Exception:
                 text = src.read_text(encoding="utf-8", errors="replace")
 
         if not text.strip():
@@ -870,6 +940,37 @@ class ToolRegistry:
         full_doc_md = f"<!-- Nguồn tệp gốc: {src.name} -->\n\n{text}"
         dst.write_text(full_doc_md, encoding="utf-8")
         return self._format_extracted_preview(full_doc_md, dst, src.name)
+
+    def tool_browse_web(
+        self,
+        url: str,
+        mode: str = "read",
+        screenshot_name: str = "",
+        full_page: bool = False,
+        actions: list[dict[str, Any]] | None = None,
+    ) -> str:
+        res = self.browser.browse_url(
+            url=url,
+            mode=mode,
+            screenshot_name=screenshot_name,
+            full_page=full_page,
+            actions=actions,
+        )
+        parts: list[str] = []
+        if res.get("title"):
+            parts.append(f"Tiêu đề trang: {res['title']} ({res['url']})")
+        if res.get("action_logs"):
+            parts.append("Thao tác đã thực hiện:\n- " + "\n- ".join(res["action_logs"]))
+        if res.get("screenshot_rel"):
+            parts.append(
+                f"Đã chụp ảnh trang web lưu tại: workspace/sandbox/{res['screenshot_rel']} "
+                f"(hiển thị trực tiếp: /api/sandbox/{res['screenshot_rel']})"
+            )
+        md = res.get("markdown", "")
+        if md and mode != "screenshot":
+            md_path = res.get("md_path") or self.guardrails.assert_in_sandbox("browser_page.md")
+            parts.append(self._format_extracted_preview(md, md_path, f"Playwright ({res['url']})"))
+        return "\n\n".join(parts) if parts else "Đã mở trang web nhưng không có nội dung văn bản."
 
     def tool_write_handoff_brief(self, content: str, filename: str = "brief.md") -> str:
         saved = self.handoff.write_raw_file(filename, content)
@@ -1063,6 +1164,7 @@ ROLE_TOOL_MATRIX: dict[str, list[str]] = {
     "research": [
         "web_search",
         "convert_doc_to_md",
+        "browse_web",
         "read_file",
         "write_sandbox_file",
         "run_sandbox_python",

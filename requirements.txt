@@ -22,3 +22,8 @@ fastembed>=0.10.0
 fastapi>=0.115.0
 uvicorn>=0.32.0
 httpx>=0.27.0
+# Giai đoạn 4 — Đôi mắt OCR CPU ONNX (0 MB VRAM) & Đôi tay Trình duyệt JS:
+rapidocr-onnxruntime>=1.4.0
+pypdfium2>=4.30.0
+Pillow>=10.0.0
+playwright>=1.50.0

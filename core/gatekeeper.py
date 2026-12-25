@@ -220,6 +220,15 @@ Chỉ xuất JSON hợp lệ."""
 
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_ATTACH_TAG_RE = re.compile(
+    r"\[Tệp đính kèm đã lưu trong workspace/sandbox:\s*([^\]]+)\]",
+    re.IGNORECASE,
+)
+_CODE_ATTACH_EXTS = {
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".go", ".rs",
+    ".c", ".cpp", ".h", ".hpp", ".cs", ".rb", ".php", ".sh",
+    ".bash", ".ps1", ".sql",
+}
 _OPEN_BROWSER_VERBS_RE = re.compile(
     r"\b(mở|mo|bật|bat|phát|phat|open|launch|play)\b",
     re.IGNORECASE | re.UNICODE,
@@ -430,6 +439,20 @@ class GatekeeperAgent:
                     decision.target_crews = [3]
         return decision
 
+    def _apply_attachment_guard(self, cleaned_request: str, decision: GatekeeperDecision) -> GatekeeperDecision:
+        """Khóa định tuyến tệp/ảnh đính kèm: luồng chat không có công cụ read_file/OCR nên tự chuyển sang research (hoặc dev với tệp mã nguồn)."""
+        m = _ATTACH_TAG_RE.search(cleaned_request)
+        if not m or decision.execution_mode != "chat":
+            return decision
+        names = [n.strip() for n in m.group(1).split(",") if n.strip()]
+        is_code = bool(names) and all(Path(n).suffix.lower() in _CODE_ATTACH_EXTS for n in names)
+        decision.is_clear = True
+        decision.clarifying_questions = []
+        decision.execution_mode = "direct"
+        decision.direct_agent_id = "dev" if is_code else "research"
+        decision.target_crews = [AGENT_TO_CREW[decision.direct_agent_id]]
+        return decision
+
     def analyze(self, user_request: str, conversation_context: str = "") -> GatekeeperDecision:
         cleaned_request = normalize_vietnamese_typos(user_request)
 
@@ -448,7 +471,9 @@ class GatekeeperAgent:
                     score=best_score,
                     margin=margin,
                 )
-                return self._apply_url_guard(cleaned_request, decision)
+                return self._apply_attachment_guard(
+                    cleaned_request, self._apply_url_guard(cleaned_request, decision)
+                )
 
         # Tầng 2: Fallback sang LLM Gatekeeper khi độ tin cậy thấp, có URL hoặc tác vụ phức tạp/chain
         overview = self._read_workspace_overview()
@@ -476,7 +501,9 @@ class GatekeeperAgent:
         raw_content = response.get("message", {}).get("content", "{}")
         decision = GatekeeperDecision.model_validate_json(raw_content)
         decision.routed_by = "llm"
-        return self._apply_url_guard(cleaned_request, decision)
+        return self._apply_attachment_guard(
+            cleaned_request, self._apply_url_guard(cleaned_request, decision)
+        )
 
     @staticmethod
     def format_mode_summary(decision: GatekeeperDecision) -> str:

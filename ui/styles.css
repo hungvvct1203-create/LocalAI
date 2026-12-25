@@ -659,6 +659,39 @@ html, body {
   max-width: 78%;
   white-space: pre-wrap;
   word-break: break-word;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.user-img-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.user-attach-link {
+  display: inline-block;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.user-attach-img {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  object-fit: cover;
+  background: #0F141C;
+}
+
+.attach-thumb {
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  object-fit: cover;
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 .msg-ai {

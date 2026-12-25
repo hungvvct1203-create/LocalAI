@@ -135,3 +135,20 @@ red_level:
     - "id_ed25519"
     - "credentials.json"
     - "service_account.json"
+
+browser_security:
+  description: "Khóa an toàn trình duyệt Playwright: Mức Xanh cho đọc/chụp (chống SSRF), Mức Vàng cho tương tác, Mức Đỏ cấm CAPTCHA & thanh toán"
+  allowed_schemes:
+    - "http"
+    - "https"
+  blocked_hosts:
+    - "localhost"
+    - "localhost.localdomain"
+    - "metadata.google.internal"
+    - "metadata"
+  blocked_url_patterns:
+    - "(?i)(recaptcha|hcaptcha|turnstile|arkoselabs|funcaptcha|geetest|challenges\\.cloudflare\\.com|/captcha)"
+    - "(?i)(checkout|payment|billing|pay\\.|stripe\\.com/c/pay|paypal\\.com/checkout|vnpay|momo\\.vn/pay|zalopay|onepay|order/pay|credit-card)"
+  blocked_interaction_patterns:
+    - "(?i)(recaptcha|hcaptcha|turnstile|captcha|g-recaptcha|cf-turnstile|verify.*human|i\\s*am\\s*human|anti-?bot)"
+    - "(?i)(pay\\s*now|thanh\\s*toán|place\\s*order|đặt\\s*hàng|confirm\\s*payment|cvv|cvc|card.?number|credit.?card|debit.?card|số\\s*thẻ)"

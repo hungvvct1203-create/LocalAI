@@ -1881,3 +1881,236 @@ def test_phase3_flat_tool_matrix_zero_dead_tools(guardrails: PermissionGuardrail
     used_tools = {t for names in ROLE_TOOL_MATRIX.values() for t in names}
     dead_tools = reg.registered_tool_names() - used_tools
     assert dead_tools == set(), f"Phát hiện dead tools chưa gán cho Agent nào: {dead_tools}"
+    assert "browse_web" in ROLE_TOOL_MATRIX["research"]
+
+
+def _make_text_image(path: Path, text: str) -> Path:
+    """Tạo ảnh PNG nền trắng chữ đen rõ nét bằng Pillow để kiểm thử RapidOCR CPU thật."""
+    from PIL import Image, ImageDraw, ImageFont  # type: ignore
+
+    img = Image.new("RGB", (900, 220), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    font = None
+    for candidate in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        if Path(candidate).exists():
+            font = ImageFont.truetype(candidate, 52)
+            break
+    if font is None:
+        font = ImageFont.load_default()
+    draw.text((40, 75), text, fill=(0, 0, 0), font=font)
+    img.save(str(path))
+    return path
+
+
+def test_phase4_ocr_image_cpu_zero_vram(guardrails: PermissionGuardrails) -> None:
+    from core.rag import LocalKnowledgeRAG, ocr_image_file
+
+    img_path = _make_text_image(guardrails.sandbox_root / "invoice_demo.png", "LOCALAI 2026 TOTAL 500")
+    ocr_text = ocr_image_file(img_path)
+    assert "LOCALAI" in ocr_text.upper() or "2026" in ocr_text or "500" in ocr_text
+
+    # Tool convert_doc_to_md và read_file tự bóc chữ OCR CPU trên ảnh trong sandbox
+    hm = HandoffManager(guardrails)
+    reg = ToolRegistry(guardrails, hm)
+    md_out = reg.tool_convert_doc_to_md("invoice_demo.png", output_md_name="invoice_ocr.md")
+    assert "OCR" in md_out
+    assert (guardrails.sandbox_root / "invoice_ocr.md").exists()
+
+    read_out = reg.tool_read_file("invoice_demo.png")
+    assert "OCR CPU" in read_out
+
+    # Kho tri thức RAG tự bóc chữ ảnh nạp vào
+    rag = LocalKnowledgeRAG(guardrails.project_root, enable_dense=False, enable_rerank=False)
+    res = rag.ingest_bytes("invoice_kb.png", img_path.read_bytes())
+    assert res["chunk_count"] >= 1
+    hits = rag.query("LOCALAI 2026", top_k=2)
+    assert hits and hits[0].doc_name == "invoice_kb.png"
+
+
+def test_phase4_ocr_scanned_pdf_fallback(guardrails: PermissionGuardrails) -> None:
+    from PIL import Image  # type: ignore
+    from core.rag import LocalKnowledgeRAG, extract_pdf_text_with_ocr
+
+    png_path = _make_text_image(guardrails.sandbox_root / "scan_page.png", "REPORT SCAN 98765")
+    pdf_path = guardrails.sandbox_root / "scanned_doc.pdf"
+    with Image.open(png_path) as im:
+        im.convert("RGB").save(str(pdf_path), "PDF", resolution=150.0)
+
+    # PDF dạng ảnh hoàn toàn -> pypdf trả rỗng, tự động fallback pypdfium2 + RapidOCR trên CPU
+    extracted = extract_pdf_text_with_ocr(pdf_path)
+    assert "(OCR)" in extracted
+    assert "REPORT" in extracted.upper() or "SCAN" in extracted.upper() or "98765" in extracted
+
+    rag = LocalKnowledgeRAG(guardrails.project_root, enable_dense=False, enable_rerank=False)
+    info = rag.ingest_bytes("scanned_doc.pdf", pdf_path.read_bytes())
+    assert info["chunk_count"] >= 1
+
+
+def test_phase4_browser_guardrails_ssrf_yellow_and_red(guardrails: PermissionGuardrails) -> None:
+    from core.guardrails import UserCancelledError
+
+    # 1. Mức Đỏ SSRF & giao thức nguy hiểm
+    blocked_urls = [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "http://127.0.0.1:7860/",
+        "http://localhost:11434/api/tags",
+        "http://192.168.1.1/admin",
+        "http://10.0.0.5/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]:8000/",
+        "http://router.local/status",
+    ]
+    for bad_url in blocked_urls:
+        with pytest.raises(PermissionError, match="MỨC ĐỎ"):
+            guardrails.validate_browser_url(bad_url, interactive=False, resolve_dns=False)
+
+    # URL công khai hợp lệ cho chế độ đọc/chụp Mức Xanh
+    assert guardrails.validate_browser_url("https://example.com/docs", interactive=False, resolve_dns=False) == "https://example.com/docs"
+
+    # 2. Mức Đỏ cấm tuyệt đối tương tác trên trang CAPTCHA hoặc thanh toán
+    for red_url in (
+        "https://shop.example.com/checkout/payment",
+        "https://challenges.cloudflare.com/turnstile",
+        "https://example.com/recaptcha/verify",
+    ):
+        with pytest.raises(PermissionError, match="MỨC ĐỎ"):
+            guardrails.validate_browser_interaction(red_url, [{"action": "click", "selector": "#btn"}])
+
+    # Cấm selector/thao tác nhắm vào CAPTCHA hoặc thẻ thanh toán ngay cả trên URL bình thường
+    for bad_action in (
+        {"action": "click", "selector": ".g-recaptcha"},
+        {"action": "fill", "selector": "#credit-card-number", "value": "4111"},
+        {"action": "click", "selector": "button", "label": "Thanh toán ngay"},
+    ):
+        with pytest.raises(PermissionError, match="MỨC ĐỎ"):
+            guardrails.validate_browser_interaction("https://example.com/form", [bad_action])
+
+    # 3. Thao tác tương tác hợp lệ bắt buộc duyệt Mức Vàng
+    approvals: list[str] = []
+    guardrails.approval_callback = lambda prompt: (approvals.append(prompt), False)[1]
+    with pytest.raises(UserCancelledError):
+        guardrails.validate_browser_interaction(
+            "https://example.com/search",
+            [{"action": "fill", "selector": "input[name=q]", "value": "LocalAI"}],
+        )
+    assert len(approvals) == 1
+
+    guardrails.approval_callback = lambda prompt: (approvals.append(prompt), True)[1]
+    guardrails.validate_browser_interaction(
+        "https://example.com/search",
+        [{"action": "click", "selector": "button[type=submit]"}],
+    )
+    assert len(approvals) == 2
+
+
+def test_phase4_browser_tool_read_and_screenshot_mocked(guardrails: PermissionGuardrails) -> None:
+    from unittest.mock import patch
+    from core.browser_tool import BrowserTool, looks_like_js_rendered_shell
+
+    assert looks_like_js_rendered_shell('<div id="root"></div><script src="app.js"></script>', "")
+    assert not looks_like_js_rendered_shell("<html><body>" + ("Hello world " * 40) + "</body></html>", "Hello world " * 40)
+
+    bt = BrowserTool(guardrails)
+    hm = HandoffManager(guardrails)
+    reg = ToolRegistry(guardrails, hm)
+
+    fake_png = guardrails.sandbox_root / "mock_shot.png"
+    _make_text_image(fake_png, "MOCK SCREENSHOT")
+
+    with patch.object(
+        reg.browser,
+        "browse_url",
+        return_value={
+            "url": "https://example.com",
+            "title": "Example SPA",
+            "markdown": "# Example SPA\n\nNội dung đã render bằng JavaScript.",
+            "md_path": guardrails.sandbox_root / "browser_page.md",
+            "screenshot_path": fake_png,
+            "screenshot_rel": "mock_shot.png",
+            "action_logs": [],
+        },
+    ):
+        out = reg.tool_browse_web("https://example.com", mode="read_and_screenshot", screenshot_name="mock_shot.png")
+        assert "Example SPA" in out
+        assert "/api/sandbox/mock_shot.png" in out
+        assert "JavaScript" in out
+
+    # Đảm bảo BrowserTool từ chối ngay URL SSRF trước cả khi khởi chạy Playwright
+    with pytest.raises(PermissionError, match="MỨC ĐỎ"):
+        bt.browse_url("http://127.0.0.1:7860/", mode="read")
+
+
+def test_phase4_web_upload_image_flag_and_ui_preview(tmp_path: Path) -> None:
+    from config.settings import PROJECT_ROOT
+    from web_ui import LocalAIWebApp
+
+    app = LocalAIWebApp()
+    app.guardrails = PermissionGuardrails(project_root=tmp_path)
+    png_info = app.save_uploaded_file("error_shot.png", b"\x89PNG\r\n\x1a\nfake")
+    txt_info = app.save_uploaded_file("notes.txt", b"hello")
+    assert png_info["is_image"] is True
+    assert txt_info["is_image"] is False
+
+    app_js = (PROJECT_ROOT / "ui" / "app.js").read_text(encoding="utf-8")
+    assert "user-img-grid" in app_js
+    assert "user-attach-img" in app_js
+    assert "attach-thumb" in app_js
+    assert 'addEventListener("paste"' in app_js
+
+
+def test_phase4_attachment_routing_guard_prevents_chat_bypass() -> None:
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    chat_json = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="chat",
+        action_brief="Dịch văn bản",
+    ).model_dump_json()
+    mock_llm.chat.return_value = {"message": {"content": chat_json}}
+
+    # 1. SemanticRouter trả về 'chat' khi người dùng dán ảnh kèm câu lệnh dịch -> phải ép sang research
+    gk = GatekeeperAgent(mock_llm, enable_semantic_router=False)
+    fake_router = MagicMock()
+    fake_router.classify.return_value = ("chat", 0.911, 0.037)
+    gk.semantic_router = fake_router
+
+    img_msg = (
+        "[Tệp đính kèm đã lưu trong workspace/sandbox: pasted_image_2026.png]\n\n"
+        "Dịch đoạn văn tiếng Anh trong ảnh này sang tiếng Việt tự nhiên"
+    )
+    d_img = gk.analyze(img_msg)
+    assert d_img.execution_mode == "direct"
+    assert d_img.direct_agent_id == "research"
+    assert d_img.target_crews == [3]
+
+    # 2. Tệp mã nguồn .py bị phân nhầm sang chat -> tự động chuyển sang dev
+    py_msg = (
+        "[Tệp đính kèm đã lưu trong workspace/sandbox: helper.py]\n\n"
+        "Giải thích ngắn gọn hàm trong tệp này giúp mình"
+    )
+    d_py = gk.analyze(py_msg)
+    assert d_py.execution_mode == "direct"
+    assert d_py.direct_agent_id == "dev"
+    assert d_py.target_crews == [2]
+
+    # 3. Fallback LLM Gatekeeper chọn nhầm chat khi có ảnh -> vẫn bị _apply_attachment_guard chặn
+    gk_llm = GatekeeperAgent(mock_llm, enable_semantic_router=False)
+    d_llm = gk_llm.analyze(img_msg)
+    assert d_llm.execution_mode == "direct"
+    assert d_llm.direct_agent_id == "research"
+    assert d_llm.target_crews == [3]
+
+    # 4. Đã định tuyến đúng vào study thì giữ nguyên study
+    fake_router.classify.return_value = ("study", 0.92, 0.04)
+    pdf_msg = (
+        "[Tệp đính kèm đã lưu trong workspace/sandbox: giao_trinh.pdf]\n\n"
+        "Tạo bộ slide thuyết trình PowerPoint từ tài liệu này"
+    )
+    d_study = gk.analyze(pdf_msg)
+    assert d_study.execution_mode == "direct"
+    assert d_study.direct_agent_id == "study"
+    assert d_study.target_crews == [4]

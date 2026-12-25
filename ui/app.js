@@ -883,13 +883,67 @@
   });
 
   /* --- Streaming Chat & Inline Approval --- */
-  function appendUserMessage(text) {
+  const IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|gif|tiff?)$/i;
+
+  function isImageFilename(name) {
+    return IMAGE_EXT_RE.test(String(name || "").trim());
+  }
+
+  function extractAttachedImagesFromText(text) {
+    const raw = String(text || "");
+    const m = raw.match(/\[Tệp đính kèm đã lưu trong workspace\/sandbox:\s*([^\]]+)\]/i);
+    if (!m) return { cleanText: raw, images: [] };
+    const names = m[1].split(",").map((s) => s.trim()).filter(Boolean);
+    const images = names.filter(isImageFilename).map((rel) => ({ name: rel.split("/").pop(), rel_path: rel }));
+    const cleanText = raw.replace(m[0], "").trim();
+    return { cleanText, images };
+  }
+
+  function appendUserMessage(text, attachedImages = []) {
     welcomeBlock.style.display = "none";
     const row = document.createElement("div");
     row.className = "msg-row msg-user";
     const bubble = document.createElement("div");
     bubble.className = "bubble";
-    bubble.textContent = text;
+
+    const parsed = extractAttachedImagesFromText(text);
+    const seen = new Set();
+    const images = [];
+    for (const img of [...(attachedImages || []), ...parsed.images]) {
+      if (!img || !img.rel_path || seen.has(img.rel_path)) continue;
+      if (!isImageFilename(img.rel_path)) continue;
+      seen.add(img.rel_path);
+      images.push(img);
+    }
+
+    if (images.length) {
+      const grid = document.createElement("div");
+      grid.className = "user-img-grid";
+      for (const img of images) {
+        const link = document.createElement("a");
+        link.href = `/api/sandbox/${encodeURIComponent(img.rel_path)}`;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.className = "user-attach-link";
+        const el = document.createElement("img");
+        el.className = "user-attach-img";
+        el.src = `/api/sandbox/${encodeURIComponent(img.rel_path)}?t=${Date.now()}`;
+        el.alt = img.name || img.rel_path;
+        el.loading = "lazy";
+        link.appendChild(el);
+        grid.appendChild(link);
+      }
+      bubble.appendChild(grid);
+    }
+
+    const displayBody = images.length ? parsed.cleanText : String(text || "");
+    if (displayBody) {
+      const textEl = document.createElement("div");
+      textEl.className = "bubble-text";
+      textEl.textContent = displayBody;
+      bubble.appendChild(textEl);
+    }
+
     row.appendChild(bubble);
     chatStream.appendChild(row);
     scrollToBottom();
@@ -1001,8 +1055,10 @@
     if ((!text && !stagedAttachments.length) || isBusy) return;
 
     let displayMsg = text;
+    let sentImages = [];
     if (stagedAttachments.length) {
       const names = stagedAttachments.map((f) => f.rel_path).join(", ");
+      sentImages = stagedAttachments.filter((f) => f.is_image || isImageFilename(f.rel_path));
       const attachHeader = `[Tệp đính kèm đã lưu trong workspace/sandbox: ${names}]`;
       displayMsg = text ? `${text}\n\n📎 ${names}` : `📎 Xử lý tệp: ${names}`;
       text = text ? `${attachHeader}\n\n${text}` : `${attachHeader}\nHãy đọc và tóm tắt/phân tích tệp này giúp mình.`;
@@ -1016,7 +1072,7 @@
     messageInput.value = "";
     autoResizeInput();
 
-    appendUserMessage(displayMsg);
+    appendUserMessage(displayMsg, sentImages);
     const row = createStreamingAiRow();
     const badgesEl = row.querySelector(".step-badges");
     const thoughtBox = row.querySelector(".thought-box");
@@ -1181,11 +1237,37 @@
     }
     attachmentTray.hidden = false;
     attachmentTray.innerHTML = stagedAttachments
-      .map((f, i) =>
-        `<span class="attach-chip"><span>📎 ${escapeHtml(f.name)} (${f.size_kb} KB)</span>` +
-        `<button type="button" class="attach-remove" data-idx="${i}">×</button></span>`
-      ).join("");
+      .map((f, i) => {
+        const thumb = (f.is_image || isImageFilename(f.rel_path))
+          ? `<img class="attach-thumb" src="/api/sandbox/${encodeURIComponent(f.rel_path)}?t=${Date.now()}" alt="${escapeHtml(f.name)}" />`
+          : `<span>📎</span>`;
+        return (
+          `<span class="attach-chip">${thumb}<span>${escapeHtml(f.name)} (${f.size_kb} KB)</span>` +
+          `<button type="button" class="attach-remove" data-idx="${i}">×</button></span>`
+        );
+      }).join("");
   }
+
+  messageInput.addEventListener("paste", (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const pastedFiles = [];
+    for (const item of items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (blob) {
+          const ext = (item.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+          const fname = blob.name && blob.name !== "image.png"
+            ? blob.name
+            : `screenshot_${Date.now()}.${ext || "png"}`;
+          pastedFiles.push(new File([blob], fname, { type: blob.type }));
+        }
+      }
+    }
+    if (pastedFiles.length) {
+      e.preventDefault();
+      uploadSandboxFiles(pastedFiles);
+    }
+  });
 
   attachmentTray.addEventListener("click", (e) => {
     const btn = e.target.closest(".attach-remove");
