@@ -48,6 +48,7 @@ class ResearchDataCrew:
         is_chain_step: bool = False,
         on_event: EventCallback | None = None,
         dynamic_context: str = "",
+        deep_think: bool | None = None,
     ) -> str:
         if on_event:
             on_event({"type": "status", "text": "Research đang tra cứu, phân tích và tổng hợp..."})
@@ -67,6 +68,7 @@ class ResearchDataCrew:
             emit_tokens=not is_chain_step,
             dynamic_context=dynamic_context,
             exclude_tools=exclude,
+            deep_think=deep_think,
         )
         return out.content
 

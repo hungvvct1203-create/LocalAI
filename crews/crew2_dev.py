@@ -71,6 +71,7 @@ class DevCrew:
         handoff_context: str = "",
         on_event: EventCallback | None = None,
         dynamic_context: str = "",
+        deep_think: bool | None = None,
     ) -> str:
         if on_event:
             on_event({"type": "status", "text": "Dev đang thiết kế và triển khai mã nguồn..."})
@@ -79,8 +80,9 @@ class DevCrew:
         dev_out = self.agent.run(
             initial_prompt,
             on_event=on_event,
-            emit_tokens=False,
+            emit_tokens=True,
             dynamic_context=dynamic_context,
+            deep_think=deep_think,
         )
 
         # Chạy pytest trực tiếp bằng Python trước (0ms LLM)
@@ -106,6 +108,12 @@ class DevCrew:
                             "text": f"pytest thất bại — Dev đang phân tích & sửa lỗi (vòng {fix_round}/{MAX_QA_ROUNDS})...",
                         }
                     )
+                    on_event(
+                        {
+                            "type": "token_delta",
+                            "text": f"\n\n---\n**Kiểm thử pytest thất bại — đang tự động sửa lỗi (vòng {fix_round}/{MAX_QA_ROUNDS}):**\n\n",
+                        }
+                    )
                 fix_prompt = (
                     f"Yêu cầu gốc:\n{user_task}\n\n"
                     f"Triển khai trước đó:\n{dev_out.content}\n\n"
@@ -116,8 +124,9 @@ class DevCrew:
                 dev_out = self.agent.run(
                     fix_prompt,
                     on_event=on_event,
-                    emit_tokens=False,
+                    emit_tokens=True,
                     dynamic_context=dynamic_context,
+                    deep_think=deep_think,
                 )
 
                 if on_event:
@@ -138,7 +147,8 @@ class DevCrew:
             else:
                 qa_summary = f"QA_STATUS: FAIL (exit_code={exit_code} sau {MAX_QA_ROUNDS} vòng sửa)\n{pytest_output}"
 
-        final_text = f"{dev_out.content}\n\n**Kiểm thử pytest:** {qa_summary}".strip()
-        if on_event and final_text:
-            on_event({"type": "token_delta", "text": final_text})
+        qa_block = f"\n\n**Kiểm thử pytest:** {qa_summary}"
+        if on_event:
+            on_event({"type": "token_delta", "text": qa_block})
+        final_text = f"{dev_out.content}{qa_block}".strip()
         return final_text

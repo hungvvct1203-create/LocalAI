@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import socket
+import sys
 import threading
 from typing import Any, Callable, Iterator
 
@@ -15,6 +16,7 @@ from config.settings import (
     get_model_name,
     get_num_ctx,
     get_ollama_base_url,
+    with_thinking_override,
 )
 from core.guardrails import UserCancelledError
 
@@ -73,7 +75,11 @@ TOOL_FRIENDLY_LABELS: dict[str, str] = {
     "run_sandbox_pytest": "Đang chạy bộ kiểm thử tự động (pytest)",
     "build_slides_from_json": "Đang thiết kế và đóng gói tệp thuyết trình PowerPoint",
     "convert_marp_to_slides": "Đang xuất tệp slide từ Markdown",
-    "run_yellow_batch": "Đang thực thi lệnh trên Windows",
+    "run_yellow_batch": (
+        "Đang thực thi lệnh trên Windows"
+        if sys.platform == "win32"
+        else "Đang thực thi lệnh trên Ubuntu Linux"
+    ),
     "git_auto_snapshot": "Đang chụp bản sao lưu Git an toàn",
     "sys_info_readonly": "Đang kiểm tra thông tin cấu hình máy",
     "write_handoff_brief": "Đang tổng hợp bản bàn giao giữa các tổ",
@@ -129,11 +135,11 @@ def _build_observation_snippet(content: str, preview_chars: int) -> str:
 
 def mask_old_tool_observations(
     messages: list[dict[str, Any]],
-    keep_recent_steps: int = 1,
+    keep_recent_steps: int = 2,
     preview_chars: int = OBSERVATION_MASK_PREVIEW_CHARS,
 ) -> list[dict[str, Any]]:
-    """Observation Masking: nén kết quả tool cũ từ 2 bước trước thành 1 dòng tóm tắt ngắn,
-    chỉ giữ nguyên văn đầu ra của bước gọi công cụ gần nhất (`keep_recent_steps=1`).
+    """Observation Masking: nén kết quả tool cũ từ 3 bước trước thành 1 dòng tóm tắt ngắn,
+    giữ nguyên văn đầu ra của 2 bước gọi công cụ gần nhất (`keep_recent_steps=2`).
     """
     # Gom các chỉ số message role="tool" theo từng bước gọi tool liên tiếp
     step_groups: list[list[int]] = []
@@ -534,6 +540,19 @@ class OllamaClient:
                         t_calls = msg.get("tool_calls")
                         if t_calls:
                             tool_calls.extend(t_calls)
+
+                        if chunk.get("done") and on_event:
+                            ev_count = chunk.get("eval_count")
+                            ev_dur = chunk.get("eval_duration")
+                            if isinstance(ev_count, int) and isinstance(ev_dur, int) and ev_dur > 0:
+                                on_event(
+                                    {
+                                        "type": "metrics",
+                                        "eval_count": ev_count,
+                                        "eval_duration_ns": ev_dur,
+                                        "tok_per_sec": round(ev_count / (ev_dur / 1e9), 2),
+                                    }
+                                )
                     self._check_cancelled()
                 except (StreamCancelledError, UserCancelledError):
                     raise
@@ -579,7 +598,7 @@ class OllamaClient:
         max_tool_rounds: int = 8,
         on_event: EventCallback | None = None,
         emit_tokens: bool = True,
-        keep_recent_tool_steps: int = 1,
+        keep_recent_tool_steps: int = 2,
     ) -> str:
         """Vòng lặp suy luận + gọi công cụ cho một agent chuyên môn (Static Prefix + Observation Masking)."""
         messages: list[dict[str, Any]] = [
@@ -591,7 +610,7 @@ class OllamaClient:
 
         for _ in range(max_tool_rounds):
             self._check_cancelled()
-            # Nén kết quả tool cũ từ 2 bước trước, giữ nguyên văn bước gọi công cụ gần nhất
+            # Nén kết quả tool cũ, giữ nguyên văn 2 bước gọi công cụ gần nhất
             outbound_messages = mask_old_tool_observations(
                 messages, keep_recent_steps=keep_recent_tool_steps
             )
@@ -615,7 +634,51 @@ class OllamaClient:
 
             tool_calls = msg.get("tool_calls") or []
             if not tool_calls:
-                return (msg.get("content") or "").strip()
+                final_content = (msg.get("content") or "").strip()
+                if final_content:
+                    return final_content
+
+                # Chống lỗi AI trả chuỗi rỗng "": ép 1 lượt tổng kết ngắn (tools=None, tắt thinking)
+                self._check_cancelled()
+                if on_event:
+                    on_event({"type": "status", "text": "Đang tổng kết câu trả lời..."})
+                summary_messages = list(
+                    mask_old_tool_observations(messages, keep_recent_steps=keep_recent_tool_steps)
+                )
+                summary_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Hãy tổng kết ngắn gọn, rõ ràng kết quả bạn vừa xử lý để trả lời trực tiếp "
+                            "cho người dùng (không gọi thêm công cụ)."
+                        ),
+                    }
+                )
+                summary_cfg = with_thinking_override(role_cfg, False, model_name=self.model)
+                if on_event is not None:
+                    summary_data = self.chat_stream(
+                        messages=summary_messages,
+                        role_cfg=summary_cfg,
+                        tools=None,
+                        on_event=on_event,
+                        emit_tokens=emit_tokens,
+                    )
+                else:
+                    summary_data = self.chat(
+                        messages=summary_messages,
+                        role_cfg=summary_cfg,
+                        tools=None,
+                    )
+                fallback_text = (summary_data.get("message", {}).get("content") or "").strip()
+                if fallback_text:
+                    return fallback_text
+                fallback_msg = (
+                    "Đã hoàn tất xử lý yêu cầu, nhưng mô hình chưa xuất được phần tóm tắt. "
+                    "Bạn có thể hỏi tiếp để mình trình bày chi tiết hơn."
+                )
+                if on_event and emit_tokens:
+                    on_event({"type": "token_delta", "text": fallback_msg})
+                return fallback_msg
 
             # Nếu model vừa sinh nháp chữ vừa gọi tool, xóa phần chữ nháp trên giao diện để chờ câu chốt cuối
             if on_event and emit_tokens and msg.get("content"):

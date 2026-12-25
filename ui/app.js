@@ -1281,7 +1281,7 @@
       kbUploadStatus.textContent = msg;
       showToast(msg);
     } else {
-      kbUploadStatus.innerHTML = "Đã học xong vào <code>D:\\LocalAI\\workspace\\knowledge</code>";
+      kbUploadStatus.innerHTML = "Đã học xong vào <code>workspace/knowledge</code>";
       showToast("Đã nạp tài liệu vào Kho tri thức RAG");
     }
     pollSystemStatus();
@@ -1390,7 +1390,7 @@
       ollamaDot.classList.toggle("is-offline", !data.ollama_online);
       modelLabel.textContent = data.model || "qwen3:14b";
       gpuSummary.textContent = data.gpu_summary || "";
-      topGpuPill.textContent = `${data.model || "qwen3:14b"} · ${data.gpu_summary || "D:\\LocalAI"}`;
+      topGpuPill.textContent = `${data.model || "qwen3:14b"} · ${data.gpu_summary || "LocalAI · Ubuntu"}`;
       renderDrawers(data);
     } catch {
       ollamaDot.classList.remove("is-online");

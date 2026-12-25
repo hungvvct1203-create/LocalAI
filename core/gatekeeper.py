@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -10,8 +11,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from config.settings import PROJECT_ROOT, get_role_config
 from core.llm_client import OllamaClient
 
+_IS_WINDOWS = sys.platform == "win32"
+_OS_LABEL = "Windows" if _IS_WINDOWS else "Ubuntu Linux"
+
 CREW_LABELS: dict[int, str] = {
-    1: "Tổ 1 — SysAdmin (Hệ thống Windows)",
+    1: f"Tổ 1 — SysAdmin (Hệ thống {_OS_LABEL})",
     2: "Tổ 2 — Dev (Lập trình & Kiểm thử)",
     3: "Tổ 3 — Research (Tìm kiếm & Dữ liệu)",
     4: "Tổ 4 — Study (Học tập & Slide)",
@@ -54,14 +58,25 @@ ROUTE_PROTOTYPES: dict[str, list[str]] = {
         "Viết giúp mình một đoạn email xin nghỉ phép lịch sự",
         "Cảm ơn bạn rất nhiều nhé",
     ],
-    "sysadmin": [
-        "Mở phần mềm Notepad hoặc VS Code trên máy Windows",
-        "Mở trình duyệt Edge truy cập trang chủ YouTube",
-        "Kiểm tra cấu hình CPU, RAM và dung lượng ổ cứng máy tính",
-        "Tìm ứng dụng đã cài đặt trên Windows bằng find_windows_app",
-        "Cài đặt phần mềm bằng winget trên Windows",
-        "Chạy lệnh PowerShell kiểm tra danh sách tiến trình đang chạy",
-    ],
+    "sysadmin": (
+        [
+            "Mở phần mềm Notepad hoặc VS Code trên máy Windows",
+            "Mở trình duyệt Edge truy cập trang chủ YouTube",
+            "Kiểm tra cấu hình CPU, RAM và dung lượng ổ cứng máy tính",
+            "Tìm ứng dụng đã cài đặt trên Windows bằng find_windows_app",
+            "Cài đặt phần mềm bằng winget trên Windows",
+            "Chạy lệnh PowerShell kiểm tra danh sách tiến trình đang chạy",
+        ]
+        if _IS_WINDOWS
+        else [
+            "Mở phần mềm Firefox, Chrome hoặc VS Code trên máy Ubuntu Linux",
+            "Mở trình duyệt truy cập trang chủ YouTube",
+            "Kiểm tra cấu hình CPU, RAM và dung lượng ổ cứng máy tính",
+            "Tìm ứng dụng đã cài đặt trên Ubuntu Linux bằng find_windows_app",
+            "Cài đặt phần mềm bằng apt, snap hoặc flatpak trên Ubuntu",
+            "Chạy lệnh Bash kiểm tra danh sách tiến trình đang chạy",
+        ]
+    ),
     "dev": [
         "Viết script Python xử lý dữ liệu và tạo file test pytest trong sandbox",
         "Debug và sửa lỗi mã nguồn Python đang bị fail test",
@@ -171,11 +186,11 @@ class GatekeeperDecision(BaseModel):
         return self
 
 
-GATEKEEPER_SYSTEM_PROMPT = """Bạn là bộ phân luồng ngầm thông minh của trợ lý AI cá nhân trên máy Windows (D:\\LocalAI).
+GATEKEEPER_SYSTEM_PROMPT = f"""Bạn là bộ phân luồng ngầm thông minh của trợ lý AI cá nhân trên máy {_OS_LABEL} ({PROJECT_ROOT}).
 Nhiệm vụ: hiểu tự nhiên ý người dùng (kể cả viết tắt, thiếu dấu, sai chính tả nhẹ như "outube" -> YouTube) và xuất JSON phân luồng sang 4 Agent đơn tinh gọn.
 
 Danh sách 4 Agent đơn:
-- "sysadmin" (Tổ 1): Mở phần mềm Windows, mở trang web, kiểm tra cấu hình máy, chạy lệnh hệ thống.
+- "sysadmin" (Tổ 1): Mở phần mềm {_OS_LABEL}, mở trang web, kiểm tra cấu hình máy, chạy lệnh hệ thống.
 - "dev" (Tổ 2): Viết/sửa/chạy mã nguồn Python, xây dựng bot, kiểm thử tự động pytest trong sandbox.
 - "research" (Tổ 3): Tìm kiếm web thời sự/giá cả/tin tức, đọc/tóm tắt đường link URL & YouTube, phân tích CSV/Excel, viết báo cáo.
 - "study" (Tổ 4): Đọc/tóm tắt tài liệu học tập, soạn ghi chú Markdown, xuất slide PowerPoint .pptx/.pdf.
@@ -196,7 +211,7 @@ Nguyên tắc tự nhiên & đọc hiểu lỗi gõ phím tiếng Việt (Telex 
 - "outube" -> YouTube, "chẹc" -> check, "trôi" -> tôi.
 - QUY TẮC ĐƯỜNG LINK URL: Khi người dùng dán `http://` hoặc `https://` kèm lời nhắn:
   + Trừ khi họ nói rõ "mở link này / bật video này lên trình duyệt" (-> `sysadmin`), mọi trường hợp còn lại (tóm tắt, xem nội dung, phân tích, hỏi về link đó) BẮT BUỘC chọn `execution_mode="direct"`, `direct_agent_id="research"`!
-- Môi trường cố định là Windows PC. Ưu tiên is_clear=true cho hầu hết trường hợp.
+- Môi trường cố định là máy {_OS_LABEL}. Ưu tiên is_clear=true cho hầu hết trường hợp.
 Chỉ xuất JSON hợp lệ."""
 
 

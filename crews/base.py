@@ -4,7 +4,7 @@ import datetime
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
-from config.settings import get_role_config
+from config.settings import RoleInferenceConfig, get_role_config, with_thinking_override
 from core.llm_client import EventCallback, OllamaClient
 from core.tools import ToolRegistry
 
@@ -80,8 +80,10 @@ class RoleAgent:
         emit_tokens: bool = True,
         dynamic_context: str = "",
         exclude_tools: set[str] | None = None,
+        deep_think: bool | None = None,
+        role_cfg_override: RoleInferenceConfig | None = None,
     ) -> AgentRunOutput:
-        # Đẩy phần động (ngày giờ Windows, bộ nhớ, kết quả RAG) sang tin nhắn user
+        # Đẩy phần động (ngày giờ hệ thống, bộ nhớ, kết quả RAG) sang tin nhắn user
         # để giữ nguyên Static Prefix trong system_prompt.
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
         user_parts = [f"[Thời gian hệ thống hiện tại trên máy: {now_str}]"]
@@ -102,14 +104,20 @@ class RoleAgent:
             schemas = self.tool_schemas
             handlers = self.tool_handlers
 
+        effective_cfg = role_cfg_override or (
+            with_thinking_override(self.role_cfg, deep_think, model_name=self.llm.model)
+            if deep_think is not None
+            else self.role_cfg
+        )
+
         content = self.llm.run_agent_loop(
             system_prompt=self.system_prompt,
             user_prompt=full_user_prompt,
-            role_cfg=self.role_cfg,
+            role_cfg=effective_cfg,
             tool_schemas=schemas,
             tool_handlers=handlers,
             max_tool_rounds=max_tool_rounds,
             on_event=on_event,
             emit_tokens=emit_tokens,
         )
-        return AgentRunOutput(role_id=self.role_id, role_name=self.role_cfg.name, content=content)
+        return AgentRunOutput(role_id=self.role_id, role_name=effective_cfg.name, content=content)

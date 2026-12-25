@@ -4,7 +4,9 @@ import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -98,6 +100,7 @@ class PermissionGuardrails:
             ind.lower()
             for ind in self.policy.get("yellow_level", {}).get("external_api_indicators", [])
         ]
+        self._bwrap_usable: bool | None = None
 
     # ------------------------------------------------------------------
     # 1. Path Traversal Guard
@@ -337,6 +340,88 @@ class PermissionGuardrails:
         return target, snapshot_note
 
     # ------------------------------------------------------------------
+    # 5b. Cô lập hộp cát cấp nhân Linux bằng Bubblewrap (bwrap)
+    # ------------------------------------------------------------------
+    def is_bwrap_usable(self) -> bool:
+        """Kiểm tra `/usr/bin/bwrap` có sẵn và tạo được namespace trên nhân Linux hiện tại không."""
+        if not sys.platform.startswith("linux"):
+            return False
+        bwrap_bin = shutil.which("bwrap")
+        if not bwrap_bin:
+            return False
+        if self._bwrap_usable is None:
+            try:
+                probe = subprocess.run(
+                    [bwrap_bin, "--unshare-net", "--ro-bind", "/", "/", "--", "/bin/true"],
+                    capture_output=True,
+                    timeout=3,
+                )
+                self._bwrap_usable = probe.returncode == 0
+            except Exception:
+                self._bwrap_usable = False
+        return self._bwrap_usable
+
+    def build_bwrap_command(
+        self,
+        python_executable: str,
+        script_path: Path,
+        allow_network: bool = False,
+    ) -> list[str]:
+        """Xây dựng lệnh Bubblewrap nhốt script Python Mức Xanh vào lồng ảo cấp nhân Linux:
+        - Tắt hoàn toàn mạng (`--unshare-net`) trừ khi allow_network=True
+        - Che kín toàn bộ `/home` bằng `--tmpfs /home` (ngăn đọc trộm `/home/<user>`)
+        - Chỉ mount ghi duy nhất `workspace/sandbox/` (`--bind`), các thư mục hệ thống & `.venv` chỉ đọc (`--ro-bind`)
+        """
+        bwrap_bin = shutil.which("bwrap") or "/usr/bin/bwrap"
+        sandbox_str = str(self.sandbox_root)
+        script_str = str(script_path.resolve())
+
+        py_path = Path(python_executable)
+        py_dir = py_path.parent.resolve()
+        py_in_container = str(py_dir / py_path.name)
+
+        cmd: list[str] = [bwrap_bin, "--die-with-parent"]
+        if not allow_network:
+            cmd.append("--unshare-net")
+
+        cmd.extend(
+            [
+                "--ro-bind", "/usr", "/usr",
+                "--ro-bind-try", "/lib", "/lib",
+                "--ro-bind-try", "/lib64", "/lib64",
+                "--ro-bind-try", "/bin", "/bin",
+                "--ro-bind-try", "/sbin", "/sbin",
+                "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+                "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+                "--ro-bind-try", "/etc/ld.so.conf", "/etc/ld.so.conf",
+                "--ro-bind-try", "/etc/ld.so.conf.d", "/etc/ld.so.conf.d",
+                "--ro-bind-try", "/etc/localtime", "/etc/localtime",
+                "--dev", "/dev",
+                "--proc", "/proc",
+                "--tmpfs", "/tmp",
+                "--tmpfs", "/home",
+            ]
+        )
+
+        # Mount read-only thư mục virtualenv nếu python nằm trong venv (để import thư viện đã cài)
+        venv_root = py_dir.parent
+        if (venv_root / "pyvenv.cfg").exists():
+            venv_str = str(venv_root)
+            cmd.extend(["--ro-bind", venv_str, venv_str])
+
+        # Chỉ cho phép ghi duy nhất bên trong workspace/sandbox/
+        cmd.extend(
+            [
+                "--bind", sandbox_str, sandbox_str,
+                "--chdir", sandbox_str,
+                "--",
+                py_in_container,
+                script_str,
+            ]
+        )
+        return cmd
+
+    # ------------------------------------------------------------------
     # 6. Thực thi lệnh có kiểm duyệt (Mức Xanh / Mức Vàng / Batch Approval)
     # ------------------------------------------------------------------
     def run_sandbox_command(
@@ -390,12 +475,22 @@ class PermissionGuardrails:
                 raise UserCancelledError(f"Người dùng từ chối chạy script có kết nối ngoài: {resolved.name}")
             env = dict(os.environ)
             risk = RiskLevel.YELLOW
+            exec_cmd: list[str] = [python_executable, str(resolved)]
         else:
             env = self.build_sanitized_env()
             risk = RiskLevel.GREEN
+            if self.is_bwrap_usable():
+                env["HOME"] = "/tmp"
+                exec_cmd = self.build_bwrap_command(
+                    python_executable=python_executable,
+                    script_path=resolved,
+                    allow_network=False,
+                )
+            else:
+                exec_cmd = [python_executable, str(resolved)]
 
         return self._execute_and_log(
-            [python_executable, str(resolved)],
+            exec_cmd,
             cwd=self.sandbox_root,
             env=env,
             risk=risk,

@@ -4,10 +4,11 @@ import contextlib
 import datetime
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from config.settings import get_role_config, with_thinking_override
+from config.settings import PROJECT_ROOT, get_role_config, with_thinking_override
 from core.conversations import ConversationStore
 from core.gatekeeper import (
     AGENT_TO_CREW,
@@ -28,7 +29,9 @@ from crews.crew2_dev import DevCrew
 from crews.crew3_research import ResearchDataCrew
 from crews.crew4_study import StudyContentCrew
 
-CHAT_ASSISTANT_SYSTEM_PROMPT = """Bạn là trợ lý AI cá nhân thân thiện, thông minh và tự nhiên chạy cục bộ trên máy Windows của người dùng (D:\\LocalAI).
+_OS_LABEL = "Windows" if sys.platform == "win32" else "Ubuntu Linux"
+
+CHAT_ASSISTANT_SYSTEM_PROMPT = f"""Bạn là trợ lý AI cá nhân thân thiện, thông minh và tự nhiên chạy cục bộ trên máy {_OS_LABEL} của người dùng ({PROJECT_ROOT}).
 Phong cách trả lời linh hoạt theo đúng giọng điệu người dùng:
 - Khi người dùng tán gẫu, đùa vui hoặc hỏi bâng quơ (ví dụ khen/chế ngoại hình, tâm sự ngắn): trả lời ngắn gọn, dí dỏm, thoải mái như bạn bè — TUYỆT ĐỐI KHÔNG lên lớp, KHÔNG phân tích dài dòng kiểu sách giáo khoa hay máy móc.
 - Khi người dùng hỏi kỹ thuật/công việc: đi thẳng vào bản chất, rõ ràng, thực tế, gãy gọn và có ví dụ cụ thể.
@@ -264,7 +267,7 @@ class MultiAgentOrchestrator:
         deep_think: bool | None = None,
     ) -> str:
         # Static Prefix Caching: cố định hoàn toàn system prompt ở đầu để Ollama tái sử dụng KV Cache.
-        # Đẩy toàn bộ dữ liệu động (ngày giờ Windows, bộ nhớ người dùng, kết quả RAG) xuống tin nhắn user cuối.
+        # Đẩy toàn bộ dữ liệu động (ngày giờ hệ thống, bộ nhớ người dùng, kết quả RAG) xuống tin nhắn user cuối.
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
         mem_block = self.memory.format_prompt_block()
 
@@ -300,6 +303,25 @@ class MultiAgentOrchestrator:
         else:
             resp = self.llm.chat(messages=messages, role_cfg=role_cfg, tools=None)
         reply = (resp.get("message", {}).get("content") or "").strip()
+        if not reply:
+            fallback_cfg = with_thinking_override(role_cfg, False, model_name=self.llm.model)
+            fallback_msgs = list(messages) + [
+                {
+                    "role": "user",
+                    "content": "Hãy trả lời ngắn gọn, rõ ràng trực tiếp cho câu hỏi trên.",
+                }
+            ]
+            if on_event is not None:
+                resp2 = self.llm.chat_stream(
+                    messages=fallback_msgs,
+                    role_cfg=fallback_cfg,
+                    tools=None,
+                    on_event=on_event,
+                    emit_tokens=True,
+                )
+            else:
+                resp2 = self.llm.chat(messages=fallback_msgs, role_cfg=fallback_cfg, tools=None)
+            reply = (resp2.get("message", {}).get("content") or "").strip()
         return self._remember(
             raw_display_user or user_request,
             reply,
@@ -319,12 +341,12 @@ class MultiAgentOrchestrator:
     )
     _WINDOWS_CMD_RE = re.compile(
         r"^(?:hãy\s+)?(?:mở|bật|tắt|đóng|khởi động lại|restart|shutdown|sleep|tăng âm|giảm âm|chụp màn hình|"
-        r"kiểm tra\s+(?:pin|ram|cpu|ổ cứng|mạng|wifi|dung lượng)|cài\s+(?:phần mềm|app|winget)|gỡ\s+cài)\b",
+        r"kiểm tra\s+(?:pin|ram|cpu|ổ cứng|mạng|wifi|dung lượng)|cài\s+(?:phần mềm|app|winget|apt|snap|flatpak)|gỡ\s+cài)\b",
         re.IGNORECASE,
     )
 
     def _should_use_rag(self, user_request: str, decision: GatekeeperDecision) -> bool:
-        """Chỉ truy xuất RAG khi câu hỏi thực sự cần kho tri thức; bỏ qua chat thường & lệnh Windows."""
+        """Chỉ truy xuất RAG khi câu hỏi thực sự cần kho tri thức; bỏ qua chat thường & lệnh hệ thống."""
         if not self.rag.list_documents():
             return False
 
@@ -526,24 +548,6 @@ class MultiAgentOrchestrator:
                 artifacts=new_files,
             )
 
-    def _override_crew_thinking(self, crew_ids: list[int], enabled: bool) -> list[tuple[RoleAgent, Any]]:
-        """Tạm ghi đè role_cfg của agent trong tổ khi người dùng bật công tắc Thinking."""
-        saved: list[tuple[RoleAgent, Any]] = []
-        for cid in crew_ids:
-            crew = self.crews.get(cid)
-            if crew is None:
-                continue
-            for val in vars(crew).values():
-                if isinstance(val, RoleAgent):
-                    saved.append((val, val.role_cfg))
-                    val.role_cfg = with_thinking_override(val.role_cfg, enabled, model_name=self.llm.model)
-        return saved
-
-    @staticmethod
-    def _restore_role_configs(saved: list[tuple[RoleAgent, Any]]) -> None:
-        for agent, old_cfg in saved:
-            agent.role_cfg = old_cfg
-
     def execute_decision(
         self,
         decision: GatekeeperDecision,
@@ -565,21 +569,15 @@ class MultiAgentOrchestrator:
             agent = self.get_direct_agent(agent_id)
             if on_event:
                 on_event({"type": "status", "text": f"Chuyên gia {agent.role_cfg.name} đang xử lý..."})
-            old_cfg = agent.role_cfg
-            if deep_think is not None:
-                agent.role_cfg = with_thinking_override(old_cfg, deep_think, model_name=self.llm.model)
-            try:
-                exclude = {"write_handoff_brief"} if agent.role_id == "research" else None
-                out = agent.run(
-                    user_request,
-                    on_event=on_event,
-                    emit_tokens=True,
-                    dynamic_context=dynamic_context,
-                    exclude_tools=exclude,
-                )
-            finally:
-                if deep_think is not None:
-                    agent.role_cfg = old_cfg
+            exclude = {"write_handoff_brief"} if agent.role_id == "research" else None
+            out = agent.run(
+                user_request,
+                on_event=on_event,
+                emit_tokens=True,
+                dynamic_context=dynamic_context,
+                exclude_tools=exclude,
+                deep_think=deep_think,
+            )
             if self.strict_brief:
                 return f"### [Fast Path — {out.role_id} {out.role_name}]\n{out.content}"
             return out.content
@@ -588,15 +586,12 @@ class MultiAgentOrchestrator:
             if not decision.target_crews:
                 raise ValueError("Chế độ single_crew cần ít nhất 1 mã tổ trong target_crews.")
             crew_id = decision.target_crews[0]
-            saved = self._override_crew_thinking([crew_id], deep_think) if deep_think is not None else []
-            try:
-                return self.crews[crew_id].run(
-                    user_request,
-                    on_event=on_event,
-                    dynamic_context=dynamic_context,
-                )
-            finally:
-                self._restore_role_configs(saved)
+            return self.crews[crew_id].run(
+                user_request,
+                on_event=on_event,
+                dynamic_context=dynamic_context,
+                deep_think=deep_think,
+            )
 
         if decision.execution_mode == "chain":
             if not decision.target_crews:
@@ -604,33 +599,31 @@ class MultiAgentOrchestrator:
             self.handoff.clear()
             last_res = ""
             total = len(decision.target_crews)
-            saved = self._override_crew_thinking(decision.target_crews, deep_think) if deep_think is not None else []
-            try:
-                for idx, crew_id in enumerate(decision.target_crews):
-                    is_intermediate = idx < total - 1
-                    handoff_ctx = self.handoff.format_prompt_context() if idx > 0 else ""
-                    crew = self.crews[crew_id]
-                    if crew_id == 3:
-                        res = crew.run(
-                            user_request,
-                            handoff_context=handoff_ctx,
-                            is_chain_step=is_intermediate,
-                            on_event=on_event,
-                            dynamic_context=dynamic_context,
-                        )
-                    else:
-                        res = crew.run(
-                            user_request,
-                            handoff_context=handoff_ctx,
-                            on_event=on_event,
-                            dynamic_context=dynamic_context,
-                        )
-                    if is_intermediate and not self.handoff.brief_path.exists():
-                        self.handoff.write_brief(res, strict=False)
-                    last_res = res
-                return last_res
-            finally:
-                self._restore_role_configs(saved)
+            for idx, crew_id in enumerate(decision.target_crews):
+                is_intermediate = idx < total - 1
+                handoff_ctx = self.handoff.format_prompt_context() if idx > 0 else ""
+                crew = self.crews[crew_id]
+                if crew_id == 3:
+                    res = crew.run(
+                        user_request,
+                        handoff_context=handoff_ctx,
+                        is_chain_step=is_intermediate,
+                        on_event=on_event,
+                        dynamic_context=dynamic_context,
+                        deep_think=deep_think,
+                    )
+                else:
+                    res = crew.run(
+                        user_request,
+                        handoff_context=handoff_ctx,
+                        on_event=on_event,
+                        dynamic_context=dynamic_context,
+                        deep_think=deep_think,
+                    )
+                if is_intermediate and not self.handoff.brief_path.exists():
+                    self.handoff.write_brief(res, strict=False)
+                last_res = res
+            return last_res
 
         raise ValueError(f"Chế độ không hỗ trợ: {decision.execution_mode}")
 

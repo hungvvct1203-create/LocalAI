@@ -47,6 +47,7 @@ class StudyContentCrew:
         handoff_context: str = "",
         on_event: EventCallback | None = None,
         dynamic_context: str = "",
+        deep_think: bool | None = None,
     ) -> str:
         if on_event:
             on_event({"type": "status", "text": "Study đang tổng hợp tài liệu & tạo ghi chú/slide..."})
@@ -56,6 +57,7 @@ class StudyContentCrew:
             on_event=on_event,
             emit_tokens=True,
             dynamic_context=dynamic_context,
+            deep_think=deep_think,
         )
         return out.content
 

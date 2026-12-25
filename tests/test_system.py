@@ -865,7 +865,26 @@ def test_semantic_router_fast_path_and_llm_fallback() -> None:
                     out.append(np.array([0.5, 0.5, 0.0, 0.0, 0.0], dtype=np.float32))
                 elif any(k in low for k in ("python", "pytest", "bot", "code", "git", "hộp cát")):
                     out.append(route_vectors["dev"])
-                elif any(k in low for k in ("notepad", "windows", "winget", "powershell", "edge", "ổ cứng", "tiến trình")):
+                elif any(
+                    k in low
+                    for k in (
+                        "notepad",
+                        "windows",
+                        "winget",
+                        "powershell",
+                        "edge",
+                        "ubuntu",
+                        "linux",
+                        "firefox",
+                        "chrome",
+                        "apt",
+                        "snap",
+                        "flatpak",
+                        "bash",
+                        "ổ cứng",
+                        "tiến trình",
+                    )
+                ):
                     out.append(route_vectors["sysadmin"])
                 elif any(k in low for k in ("giá vàng", "web", "youtube", "csv", "thị trường", "internet")):
                     out.append(route_vectors["research"])
@@ -1462,3 +1481,210 @@ def test_crew1_linux_sys_info_uses_sys_executable(guardrails: PermissionGuardrai
     assert os_info["python_executable"] == sys.executable
     py_ver = reg.tool_sys_info_readonly("python")
     assert "Python 3." in py_ver
+
+
+# ======================================================================
+# Phase 2 Tests: Ubuntu cleanup, empty-reply guard, masking=2,
+# thread-safe Think, DevCrew streaming, Bubblewrap, Red rules, num_ctx
+# ======================================================================
+
+
+def test_phase2_ubuntu_prompts_and_ui_cleaned_of_windows_leftovers() -> None:
+    import sys
+    from crews.crew1_sysadmin import _LINUX_SYSADMIN_PROMPT
+    from core.gatekeeper import GATEKEEPER_SYSTEM_PROMPT, ROUTE_PROTOTYPES
+    from core.orchestrator import CHAT_ASSISTANT_SYSTEM_PROMPT
+
+    assert "gio launch" in _LINUX_SYSADMIN_PROMPT
+    assert "gtk-launch" in _LINUX_SYSADMIN_PROMPT
+    assert "nohup xdg-open" in _LINUX_SYSADMIN_PROMPT
+    assert "</dev/null >/dev/null 2>&1 &" in _LINUX_SYSADMIN_PROMPT
+
+    if sys.platform != "win32":
+        assert "D:\\LocalAI" not in GATEKEEPER_SYSTEM_PROMPT
+        assert "D:\\LocalAI" not in CHAT_ASSISTANT_SYSTEM_PROMPT
+        assert any("Ubuntu" in p or "Linux" in p for p in ROUTE_PROTOTYPES["sysadmin"])
+
+    root = Path(__file__).resolve().parent.parent
+    index_html = (root / "ui" / "index.html").read_text(encoding="utf-8")
+    app_js = (root / "ui" / "app.js").read_text(encoding="utf-8")
+    assert "D:\\LocalAI" not in index_html
+    assert "D:\\\\LocalAI" not in app_js
+
+
+def test_phase2_ubuntu_detached_launch_exits_under_1s(guardrails: PermissionGuardrails) -> None:
+    import sys
+    import time
+
+    if sys.platform == "win32":
+        pytest.skip("Chỉ kiểm thử tách luồng ngầm trên Linux/POSIX")
+
+    t0 = time.perf_counter()
+    results = guardrails.run_yellow_batch(
+        ["nohup sleep 5 </dev/null >/dev/null 2>&1 &"]
+    )
+    elapsed = time.perf_counter() - t0
+    assert len(results) == 1
+    assert results[0].returncode == 0
+    assert elapsed < 1.0, f"Lệnh mở ngầm bị treo {elapsed:.2f}s (>= 1s)"
+
+
+def test_phase2_run_agent_loop_recovers_from_empty_reply() -> None:
+    client = OllamaClient()
+    seen_calls: list[dict] = []
+
+    def fake_chat(messages, role_cfg, json_schema=None, tools=None):
+        seen_calls.append({"tools": tools, "thinking": role_cfg.thinking})
+        if len(seen_calls) == 1:
+            # Mô phỏng model qwen3:14b suy nghĩ xong nhưng trả content rỗng ""
+            return {"message": {"role": "assistant", "content": "", "thinking": "đang nghĩ..."}}
+        return {"message": {"role": "assistant", "content": "Đã hoàn tất và tổng kết rõ ràng."}}
+
+    client.chat = fake_chat  # type: ignore[method-assign]
+    out = client.run_agent_loop(
+        system_prompt="sys",
+        user_prompt="user",
+        role_cfg=get_role_config("dev", "qwen3:14b"),
+        tool_schemas=[{"type": "function", "function": {"name": "read_file"}}],
+        tool_handlers={"read_file": lambda **kw: "ok"},
+    )
+    assert out == "Đã hoàn tất và tổng kết rõ ràng."
+    assert len(seen_calls) == 2
+    # Lượt fallback ép buộc phải tắt tools và tắt thinking
+    assert seen_calls[1]["tools"] is None
+    assert seen_calls[1]["thinking"] is False
+
+
+def test_phase2_observation_masking_default_keeps_two_recent_steps() -> None:
+    from core.llm_client import mask_old_tool_observations
+
+    file1 = "FILE_ONE_CONTENT_" + ("X" * 300)
+    file2 = "FILE_TWO_CONTENT_" + ("Y" * 300)
+    file3 = "FILE_THREE_CONTENT_" + ("Z" * 300)
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "read 3 files"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_file", "arguments": {}}}]},
+        {"role": "tool", "name": "read_file", "content": file1},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_file", "arguments": {}}}]},
+        {"role": "tool", "name": "read_file", "content": file2},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_file", "arguments": {}}}]},
+        {"role": "tool", "name": "read_file", "content": file3},
+    ]
+    # Mặc định keep_recent_steps=2 -> giữ nguyên vẹn bước 2 và bước 3, chỉ nén bước 1
+    masked = mask_old_tool_observations(msgs)
+    assert masked[3]["content"].startswith("[Đã rút gọn kết quả cũ của tool read_file:")
+    assert masked[5]["content"] == file2
+    assert masked[7]["content"] == file3
+
+
+def test_phase2_deep_think_override_is_thread_safe_no_mutation(guardrails: PermissionGuardrails) -> None:
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    orch = MultiAgentOrchestrator(mock_llm, guardrails, persist_history=False, enable_dense_rag=False)
+
+    dev_agent = orch.get_direct_agent("dev")
+    orig_cfg = dev_agent.role_cfg
+    assert orig_cfg.thinking is True
+
+    observed_during_run: list[tuple[bool, bool]] = []
+
+    def spy_loop(system_prompt, user_prompt, role_cfg, **kwargs):
+        # Trong lúc chạy, role_cfg truyền vào là False, còn dev_agent.role_cfg gốc KHÔNG BỊ SỬA ĐỔI
+        observed_during_run.append((role_cfg.thinking, dev_agent.role_cfg.thinking))
+        return "ok"
+
+    mock_llm.run_agent_loop.side_effect = spy_loop
+    decision = GatekeeperDecision(
+        is_clear=True,
+        execution_mode="direct",
+        direct_agent_id="dev",
+        action_brief="Viết code",
+    )
+    orch.execute_decision(decision, "Viết hàm", deep_think=False)
+    assert observed_during_run == [(False, True)]
+    assert dev_agent.role_cfg is orig_cfg
+
+
+def test_phase2_dev_crew_streams_tokens_in_real_time(guardrails: PermissionGuardrails) -> None:
+    mock_llm = MagicMock()
+    mock_llm.model = "qwen3:14b"
+    tools = ToolRegistry(guardrails, HandoffManager(guardrails))
+    emitted_events: list[dict] = []
+    seen_emit_flags: list[bool] = []
+
+    def fake_loop(system_prompt, user_prompt, role_cfg, on_event=None, emit_tokens=True, **kwargs):
+        seen_emit_flags.append(emit_tokens)
+        if on_event and emit_tokens:
+            on_event({"type": "token_delta", "text": "Đang viết hàm..."})
+        return "Đang viết hàm..."
+
+    mock_llm.run_agent_loop.side_effect = fake_loop
+    crew = DevCrew(mock_llm, tools)
+    crew._run_pytest_direct = lambda target=".": (0, "1 passed")  # type: ignore[method-assign]
+
+    out = crew.run("Viết hàm cộng", on_event=emitted_events.append)
+    assert seen_emit_flags == [True]
+    token_texts = [e["text"] for e in emitted_events if e.get("type") == "token_delta"]
+    assert any("Đang viết hàm..." in t for t in token_texts)
+    assert any("QA_STATUS: PASS" in t for t in token_texts)
+    assert "QA_STATUS: PASS" in out
+
+
+def test_phase2_red_level_blocks_home_rm_and_ufw(guardrails: PermissionGuardrails) -> None:
+    for cmd in (
+        "rm -rf ~",
+        "rm -rf ~/Documents",
+        "rm -rf $HOME",
+        'rm -rf "$HOME"',
+        "rm -rf ${HOME}/data",
+        "ufw disable",
+        "sudo ufw --force disable",
+        "ufw reset",
+        "sudo iptables -F",
+    ):
+        assert guardrails.classify_command(cmd) == RiskLevel.RED, f"Phải chặn Mức Đỏ: {cmd}"
+
+
+def test_phase2_bwrap_command_and_kernel_isolation(guardrails: PermissionGuardrails) -> None:
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Chỉ kiểm thử Bubblewrap trên Linux")
+
+    script = guardrails.sandbox_root / "probe_bwrap.py"
+    script.write_text(
+        "import os, socket\n"
+        "home_entries = os.listdir('/home') if os.path.exists('/home') else []\n"
+        "print('HOME_ENTRIES:', home_entries)\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "s.settimeout(1)\n"
+        "try:\n"
+        "    rc = s.connect_ex(('1.1.1.1', 80))\n"
+        "    print('NET_RC:', rc)\n"
+        "except OSError as e:\n"
+        "    print('NET_ERR:', e.errno)\n"
+        "with open('inside_ok.txt', 'w', encoding='utf-8') as f:\n"
+        "    f.write('written_in_sandbox')\n"
+        "print('SANDBOX_WRITE_OK')\n",
+        encoding="utf-8",
+    )
+
+    bwrap_cmd = guardrails.build_bwrap_command(sys.executable, script, allow_network=False)
+    assert "--unshare-net" in bwrap_cmd
+    assert "--tmpfs" in bwrap_cmd and "/home" in bwrap_cmd
+    assert "--bind" in bwrap_cmd and str(guardrails.sandbox_root) in bwrap_cmd
+
+    if guardrails.is_bwrap_usable():
+        res = guardrails.run_sandbox_python_script(script, python_executable=sys.executable)
+        assert res.returncode == 0, res.stderr_truncated
+        assert "HOME_ENTRIES: []" in res.stdout_truncated
+        assert "NET_RC: 0" not in res.stdout_truncated
+        assert "SANDBOX_WRITE_OK" in res.stdout_truncated
+        assert (guardrails.sandbox_root / "inside_ok.txt").read_text(encoding="utf-8") == "written_in_sandbox"
+
+
+def test_phase2_num_ctx_upgraded_to_24576() -> None:
+    from config.settings import get_num_ctx
+
+    assert get_num_ctx() == 24576

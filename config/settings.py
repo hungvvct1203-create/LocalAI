@@ -43,7 +43,7 @@ def get_ollama_base_url() -> str:
 
 
 def get_num_ctx() -> int:
-    return int(os.getenv("OLLAMA_NUM_CTX", "16384"))
+    return int(os.getenv("OLLAMA_NUM_CTX", "24576"))
 
 
 def load_guardrails_policy() -> dict[str, Any]:

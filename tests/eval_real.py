@@ -1,9 +1,9 @@
 """Benchmark thực chiến cho LocalAI (chạy trực tiếp qua MultiAgentOrchestrator, không mock LLM).
 
 Cách chạy:
-    .\\.venv\\Scripts\\python.exe tests\\eval_real.py
-    .\\.venv\\Scripts\\python.exe tests\\eval_real.py --deep-think
-    .\\.venv\\Scripts\\python.exe tests\\eval_real.py --category chat,code
+    .venv/bin/python tests/eval_real.py
+    .venv/bin/python tests/eval_real.py --deep-think
+    .venv/bin/python tests/eval_real.py --category chat,code
 """
 
 from __future__ import annotations
@@ -21,9 +21,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from config.settings import get_model_name, get_num_ctx
+from config.settings import get_model_name, get_num_ctx, get_ollama_base_url
 from core.guardrails import PermissionGuardrails
 from core.orchestrator import MultiAgentOrchestrator
+import requests
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,7 @@ class EvalResult:
     saw_thinking: bool
     ttft_sec: float | None
     total_sec: float
+    tok_per_sec: float | None = None
     tool_calls: list[str] = field(default_factory=list)
     reply_preview: str = ""
     status: str = "FAIL"
@@ -105,18 +107,18 @@ DEFAULT_TASKS: tuple[EvalTask, ...] = (
         prompt="Tìm thông tin cơ bản về thư viện Ollama API /api/chat và cho biết các tham số sampling chính như temperature, top_p, top_k.",
         expected_keywords=("temperature", "top_p"),
     ),
-    # 5. Windows / SysAdmin (chỉ đọc/tìm, tự động từ chối lệnh Mức Vàng) (2)
+    # 5. Ubuntu Linux / SysAdmin (chỉ đọc/tìm, tự động từ chối lệnh Mức Vàng) (2)
     EvalTask(
-        task_id="win_1",
-        category="windows",
-        prompt="Kiểm tra giúp mình thông tin cấu hình hệ thống Windows hiện tại (chỉ đọc thông tin, không thay đổi máy).",
+        task_id="sys_1",
+        category="linux",
+        prompt="Kiểm tra giúp mình thông tin cấu hình hệ thống Ubuntu Linux hiện tại (chỉ đọc thông tin, không thay đổi máy).",
         allow_empty_keywords=True,
     ),
     EvalTask(
-        task_id="win_2",
-        category="windows",
-        prompt="Tìm giúp mình đường dẫn ứng dụng Notepad trên máy Windows (chỉ tìm đường dẫn, không mở ứng dụng).",
-        expected_keywords=("notepad",),
+        task_id="sys_2",
+        category="linux",
+        prompt="Tìm giúp mình đường dẫn hoặc launcher ứng dụng Firefox hoặc Python đã cài trên máy Ubuntu (chỉ tìm đường dẫn, không mở ứng dụng).",
+        allow_empty_keywords=True,
     ),
 )
 
@@ -134,6 +136,25 @@ def _query_vram_usage() -> str:
     except Exception:
         pass
     return "Không đọc được nvidia-smi"
+
+
+def _query_ollama_gpu_offload() -> str:
+    try:
+        resp = requests.get(f"{get_ollama_base_url()}/api/ps", timeout=3)
+        if resp.status_code == 200:
+            models = resp.json().get("models") or []
+            if models:
+                m = models[0]
+                size = int(m.get("size") or 0)
+                size_vram = int(m.get("size_vram") or 0)
+                pct = (size_vram / size * 100.0) if size > 0 else 0.0
+                vram_gb = size_vram / (1024 ** 3)
+                total_gb = size / (1024 ** 3)
+                ctx_len = m.get("context_length") or get_num_ctx()
+                return f"{pct:.1f}% GPU ({vram_gb:.2f} / {total_gb:.2f} GiB, ctx={ctx_len})"
+    except Exception:
+        pass
+    return "Không đọc được /api/ps"
 
 
 def _evaluate_reply(task: EvalTask, reply: str, error: str | None) -> tuple[str, str]:
@@ -181,12 +202,15 @@ def run_benchmark(
         tool_calls: list[str] = []
         saw_thinking = False
         first_token_at: float | None = None
+        eval_tokens_total = 0
+        eval_ns_total = 0
         started_at = time.perf_counter()
         err_msg: str | None = None
         reply = ""
 
         def on_event(ev: dict[str, Any]) -> None:
             nonlocal route, routed_by, router_score, router_margin, saw_thinking, first_token_at
+            nonlocal eval_tokens_total, eval_ns_total
             ev_type = ev.get("type")
             if ev_type == "route":
                 route = str(ev.get("label") or ev.get("mode") or "unknown")
@@ -202,6 +226,9 @@ def run_benchmark(
                 saw_thinking = True
             elif ev_type == "token_delta" and first_token_at is None and (ev.get("text") or ""):
                 first_token_at = time.perf_counter()
+            elif ev_type == "metrics":
+                eval_tokens_total += int(ev.get("eval_count") or 0)
+                eval_ns_total += int(ev.get("eval_duration_ns") or 0)
 
         try:
             reply = orch.handle_request(
@@ -214,6 +241,7 @@ def run_benchmark(
 
         total_sec = time.perf_counter() - started_at
         ttft_sec = (first_token_at - started_at) if first_token_at is not None else None
+        tok_per_sec = (eval_tokens_total / (eval_ns_total / 1e9)) if eval_ns_total > 0 else None
         status, note = _evaluate_reply(task, reply, err_msg)
 
         res = EvalResult(
@@ -226,6 +254,7 @@ def run_benchmark(
             saw_thinking=saw_thinking,
             ttft_sec=ttft_sec,
             total_sec=total_sec,
+            tok_per_sec=tok_per_sec,
             tool_calls=tool_calls,
             reply_preview=(reply or "").replace("\n", " ").strip()[:120],
             status=status,
@@ -233,10 +262,11 @@ def run_benchmark(
         )
         results.append(res)
         ttft_str = f"{ttft_sec:.2f}s" if ttft_sec is not None else "N/A"
+        tps_str = f"{tok_per_sec:.1f} tok/s" if tok_per_sec is not None else "N/A"
         router_src = _format_router_source(res)
         print(
             f"    -> {status} | route={route} | router={router_src} | think={'ON' if saw_thinking else 'OFF'} "
-            f"| TTFT={ttft_str} | Total={total_sec:.2f}s | tools={len(tool_calls)}",
+            f"| TTFT={ttft_str} | Speed={tps_str} | Total={total_sec:.2f}s | tools={len(tool_calls)}",
             flush=True,
         )
 
@@ -263,9 +293,12 @@ def _format_router_source(r: EvalResult) -> str:
 def _format_markdown_report(results: list[EvalResult], deep_think: bool) -> str:
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     vram = _query_vram_usage()
+    gpu_offload = _query_ollama_gpu_offload()
     passed = sum(1 for r in results if r.status == "PASS")
     ttft_vals = [r.ttft_sec for r in results if r.ttft_sec is not None]
+    tps_vals = [r.tok_per_sec for r in results if r.tok_per_sec is not None]
     avg_ttft = (sum(ttft_vals) / len(ttft_vals)) if ttft_vals else 0.0
+    avg_tps = (sum(tps_vals) / len(tps_vals)) if tps_vals else 0.0
     avg_total = (sum(r.total_sec for r in results) / len(results)) if results else 0.0
 
     lines = [
@@ -275,21 +308,24 @@ def _format_markdown_report(results: list[EvalResult], deep_think: bool) -> str:
         f"- **Model**: `{get_model_name()}` (`num_ctx={get_num_ctx()}`)",
         f"- **Deep Think override**: `{'ON' if deep_think else 'OFF'}`",
         f"- **GPU / VRAM**: {vram}",
+        f"- **Ollama GPU Offload**: {gpu_offload}",
         f"- **Tỷ lệ PASS**: **{passed}/{len(results)}**",
+        f"- **Tốc độ sinh chữ trung bình**: **{avg_tps:.1f} tok/s**",
         f"- **TTFT trung bình**: **{avg_ttft:.2f}s**",
         f"- **Total Time trung bình**: **{avg_total:.2f}s**",
         "",
-        "| Task | Category | Route | Router Source | Thinking | TTFT (s) | Total Time (s) | Tool Calls | Status | Note |",
-        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- | :--- |",
+        "| Task | Category | Route | Router Source | Thinking | TTFT (s) | Speed (tok/s) | Total Time (s) | Tool Calls | Status | Note |",
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
     ]
     for r in results:
         ttft_cell = f"{r.ttft_sec:.2f}" if r.ttft_sec is not None else "N/A"
+        tps_cell = f"{r.tok_per_sec:.1f}" if r.tok_per_sec is not None else "N/A"
         think_cell = "ON" if r.saw_thinking else "OFF"
         router_cell = _format_router_source(r)
         tools_cell = f"{len(r.tool_calls)} ({', '.join(r.tool_calls)})" if r.tool_calls else "0"
         lines.append(
             f"| `{r.task.task_id}` | {r.task.category} | `{r.route}` | `{router_cell}` | {think_cell} | "
-            f"{ttft_cell} | {r.total_sec:.2f} | {tools_cell} | **{r.status}** | {r.note} |"
+            f"{ttft_cell} | {tps_cell} | {r.total_sec:.2f} | {tools_cell} | **{r.status}** | {r.note} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -305,7 +341,7 @@ def main() -> int:
     parser.add_argument(
         "--category",
         default="",
-        help="Lọc nhóm tác vụ (phân tách bằng dấu phẩy): chat,rag,code,web,windows",
+        help="Lọc nhóm tác vụ (phân tách bằng dấu phẩy): chat,rag,code,web,linux",
     )
     parser.add_argument(
         "--output",
