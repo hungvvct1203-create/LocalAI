@@ -249,7 +249,8 @@ class UserMemoryStore:
             parts.append("[Hồ sơ cá nhân của người dùng]:\n" + "\n".join(f"- {n}" for n in data["notes"]))
         if data["lessons"]:
             parts.append(
-                "[BÀI HỌC & QUY TẮC ĐÃ HỌC TỪ PHẢN HỒI CỦA NGƯỜI DÙNG (BẮT BUỘC TUÂN THỦ)]:\n"
+                "[BÀI HỌC & QUY TẮC ĐÃ HỌC (chỉ áp dụng khi đúng ngữ cảnh tương ứng; "
+                "tuyệt đối KHÔNG ép quy tắc của tác vụ khác như YouTube/mốc thời gian vào câu chuyện phiếm)]:\n"
                 + "\n".join(f"- {l}" for l in data["lessons"])
             )
         return "\n\n".join(parts)

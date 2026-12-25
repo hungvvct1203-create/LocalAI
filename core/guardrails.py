@@ -102,7 +102,14 @@ class PermissionGuardrails:
     # ------------------------------------------------------------------
     # 1. Path Traversal Guard
     # ------------------------------------------------------------------
+    @staticmethod
+    def _is_windows_drive_path(path_str: str) -> bool:
+        return bool(re.match(r"^[a-zA-Z]:[\\/]", path_str.strip()))
+
     def assert_in_sandbox(self, target_path: str | Path) -> Path:
+        raw_str = str(target_path)
+        if self._is_windows_drive_path(raw_str) and os.name != "nt":
+            raise PermissionError(f"Bị chặn: Đường dẫn tuyệt đối ngoài sandbox ({raw_str})")
         candidate = Path(target_path)
         if not candidate.is_absolute():
             # Chấp nhận cả "foo.py" lẫn "workspace/sandbox/foo.py"
@@ -117,6 +124,9 @@ class PermissionGuardrails:
         return resolved
 
     def assert_in_handoff(self, target_path: str | Path) -> Path:
+        raw_str = str(target_path)
+        if self._is_windows_drive_path(raw_str) and os.name != "nt":
+            raise PermissionError(f"Bị chặn: Đường dẫn tuyệt đối ngoài handoff ({raw_str})")
         candidate = Path(target_path)
         if not candidate.is_absolute():
             parts = candidate.parts
@@ -133,6 +143,9 @@ class PermissionGuardrails:
         """Chỉ cho phép agent đọc bên trong `workspace/` (sandbox, handoff, templates).
         Chặn cứng thư mục hệ thống Mức Đỏ, tệp cấu hình nhạy cảm (.env, ollama.env) và mọi đường dẫn ngoài workspace/.
         """
+        raw_str = str(target_path)
+        if self._is_windows_drive_path(raw_str) and os.name != "nt":
+            raise PermissionError(f"Mức Đỏ — Cấm đọc đường dẫn ngoài workspace/: {raw_str}")
         candidate = Path(target_path)
         if not candidate.is_absolute():
             if candidate.parts and candidate.parts[0].lower() == "workspace":
@@ -145,7 +158,8 @@ class PermissionGuardrails:
         lowered = str(resolved).lower()
 
         for blocked in self._red_path_prefixes:
-            if lowered.startswith(blocked):
+            b_norm = blocked.rstrip("/\\")
+            if lowered == b_norm or lowered.startswith(b_norm + "/") or lowered.startswith(b_norm + "\\"):
                 raise PermissionError(f"Mức Đỏ — Cấm đọc thư mục hệ thống: {resolved}")
 
         if resolved.name.lower() in self._sensitive_filenames:

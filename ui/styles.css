@@ -175,6 +175,22 @@ html, body {
   background: rgba(59, 130, 246, 0.14);
 }
 
+.archive-badge {
+  margin-left: 4px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 999px;
+  background: #232833;
+  color: var(--ink-secondary);
+}
+
+.icon-btn-sm.is-active .archive-badge {
+  background: rgba(59, 130, 246, 0.25);
+  color: #BFDBFE;
+}
+
 .rail-search input {
   width: 100%;
   background: var(--bg-elevated);
@@ -318,6 +334,16 @@ html, body {
   opacity: 0.62;
 }
 
+.conv-item.is-unread .conv-title-text {
+  color: #FFFFFF;
+  font-weight: 700;
+}
+
+.row-act-btn.act-delete:hover {
+  background: rgba(239, 68, 68, 0.18);
+  color: #FCA5A5;
+}
+
 .unread-dot {
   width: 7px;
   height: 7px;
@@ -441,9 +467,39 @@ html, body {
   text-align: left;
 }
 
-.ctx-item:hover {
+.ctx-item:hover,
+.ctx-item.is-submenu-open {
   background: #2A303D;
   color: #FFFFFF;
+}
+
+.ctx-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ctx-item:disabled:hover {
+  background: transparent;
+  color: #E5E9F0;
+}
+
+.ctx-submenu {
+  z-index: 210;
+  width: 216px;
+}
+
+.ctx-sub-hint {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+  margin-top: 1px;
+}
+
+.ctx-sub-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
 }
 
 .ctx-left {
@@ -1155,6 +1211,12 @@ html, body {
   border-radius: 9px;
   font-size: 0.84rem;
   box-shadow: 0 10px 25px rgba(0, 0, 0, 0.45);
+}
+
+.toast.is-error {
+  background: #3B181B;
+  border-color: rgba(239, 68, 68, 0.65);
+  color: #FEE2E2;
 }
 
 @media (max-width: 860px) {

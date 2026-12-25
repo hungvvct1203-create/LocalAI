@@ -502,10 +502,33 @@ def create_app(web_app: LocalAIWebApp | None = None) -> FastAPI:
         return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
     @api.get("/api/conversations/{cid}/export")
-    async def api_conversation_export(cid: str) -> JSONResponse:
+    async def api_conversation_export(cid: str, format: str = "markdown") -> JSONResponse:
         real_id = urllib.parse.unquote(cid).strip("/")
+        fmt = format.lower().strip()
+        if fmt == "text":
+            text = await asyncio.to_thread(state.orchestrator.conversations.export_text, real_id)
+            if not text:
+                return JSONResponse({"error": "Không tìm thấy hội thoại"}, status_code=404)
+            return JSONResponse(
+                {"format": "text", "content": text, "markdown": text},
+                headers={"Cache-Control": "no-store"},
+            )
+        if fmt == "json":
+            payload = await asyncio.to_thread(state.orchestrator.conversations.export_json, real_id)
+            if payload is None:
+                return JSONResponse({"error": "Không tìm thấy hội thoại"}, status_code=404)
+            content = json.dumps(payload, ensure_ascii=False, indent=2)
+            return JSONResponse(
+                {"format": "json", "content": content, "data": payload},
+                headers={"Cache-Control": "no-store"},
+            )
         md = await asyncio.to_thread(state.orchestrator.conversations.export_markdown, real_id)
-        return JSONResponse({"markdown": md}, headers={"Cache-Control": "no-store"})
+        if not md:
+            return JSONResponse({"error": "Không tìm thấy hội thoại"}, status_code=404)
+        return JSONResponse(
+            {"format": "markdown", "content": md, "markdown": md},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @api.get("/api/conversations/{cid}")
     async def api_conversation_detail(cid: str) -> JSONResponse:
@@ -657,38 +680,66 @@ def create_app(web_app: LocalAIWebApp | None = None) -> FastAPI:
         if err is not None:
             return err
         assert body is not None
-        action = str(body.get("action") or "")
-        cid = str(body.get("id") or "")
+        action = str(body.get("action") or "").strip().lower()
+        cid = str(body.get("id") or "").strip()
         cs = state.orchestrator.conversations
         conv: dict[str, Any] | None = None
         if action == "new":
             conv = cs.create_conversation()
         elif action == "select":
-            conv = cs.get_conversation(cid)
+            conv = cs.get_conversation(cid or None)
         elif action == "rename":
-            conv = cs.rename(cid, str(body.get("title") or ""))
+            new_title = str(body.get("title") or "").strip()
+            if not new_title:
+                return JSONResponse({"error": "Tiêu đề không được để trống"}, status_code=400)
+            conv = cs.rename(cid, new_title)
+            if conv is None:
+                return JSONResponse({"error": "Không tìm thấy hội thoại để đổi tên"}, status_code=404)
         elif action == "pin":
             conv = cs.toggle_pin(cid)
+            if conv is None:
+                return JSONResponse({"error": "Không tìm thấy hội thoại để ghim"}, status_code=404)
         elif action == "unread":
             conv = cs.toggle_unread(cid)
+            if conv is None:
+                return JSONResponse({"error": "Không tìm thấy hội thoại để đánh dấu"}, status_code=404)
         elif action == "archive":
             conv = cs.toggle_archive(cid)
+            if conv is None:
+                return JSONResponse({"error": "Không tìm thấy hội thoại để lưu trữ"}, status_code=404)
         elif action == "fork":
-            idx = body.get("msg_index")
-            conv = cs.fork(cid, int(idx) if idx is not None else None)
+            raw_idx = body.get("msg_index")
+            idx: int | None = None
+            if raw_idx is not None:
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    return JSONResponse({"error": "Chỉ số tin nhắn không hợp lệ"}, status_code=400)
+            conv = cs.fork(cid, idx)
+            if conv is None:
+                return JSONResponse({"error": "Không tìm thấy hội thoại để tách nhánh (Fork)"}, status_code=404)
         elif action == "split":
-            idx = body.get("msg_index")
-            conv = cs.split(cid, int(idx) if idx is not None else None)
+            raw_idx = body.get("msg_index")
+            idx = None
+            if raw_idx is not None:
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    return JSONResponse({"error": "Chỉ số tin nhắn không hợp lệ"}, status_code=400)
+            conv = cs.split(cid, idx)
+            if conv is None:
+                return JSONResponse({"error": "Không tìm thấy hội thoại để tách (Split)"}, status_code=404)
         elif action == "delete":
             conv = cs.delete(cid)
         else:
             return JSONResponse({"error": f"Hành động không hỗ trợ: {action}"}, status_code=400)
 
         inc_arch = bool(body.get("include_archived", False))
+        search_q = str(body.get("q") or "")
         return JSONResponse(
             {
                 "conversation": conv,
-                "summary": cs.list_summaries(include_archived=inc_arch),
+                "summary": cs.list_summaries(include_archived=inc_arch, search_query=search_q),
             }
         )
 

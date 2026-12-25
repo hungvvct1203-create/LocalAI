@@ -197,11 +197,15 @@ def test_duplicate_tool_call_blocked_in_agent_loop() -> None:
 
 
 def test_yellow_batch_aborts_immediately_on_nonzero_exit(guardrails: PermissionGuardrails) -> None:
+    import shlex
+    import sys
+
+    py = shlex.quote(sys.executable) if sys.platform != "win32" else f'"{sys.executable}"'
     results = guardrails.run_yellow_batch(
         [
-            "python -c \"print('step1')\"",
-            "python -c \"import sys; sys.exit(1)\"",
-            "python -c \"print('should_not_run')\"",
+            f"{py} -c \"print('step1')\"",
+            f"{py} -c \"import sys; sys.exit(1)\"",
+            f"{py} -c \"print('should_not_run')\"",
         ]
     )
     assert len(results) == 2
@@ -433,11 +437,28 @@ def test_windows_job_object_kills_attached_child_on_close() -> None:
             child.kill()
 
 
-def test_find_windows_app_discovers_real_executables(guardrails: PermissionGuardrails) -> None:
+def test_find_windows_app_discovers_real_executables(guardrails: PermissionGuardrails, tmp_path: Path) -> None:
+    import sys
+
     hm = HandoffManager(guardrails)
     reg = ToolRegistry(guardrails, hm)
-    out = reg.tool_find_windows_app("notepad")
-    assert "notepad" in out.lower()
+    if sys.platform == "win32":
+        out = reg.tool_find_windows_app("notepad")
+        assert "notepad" in out.lower()
+    else:
+        out = reg.tool_find_windows_app("python3")
+        assert "python3" in out.lower()
+        assert "[PATH]" in out or "[Desktop]" in out
+
+        fake_desktop = tmp_path / "demo-app.desktop"
+        fake_desktop.write_text(
+            "[Desktop Entry]\nName=Demo App\nExec=/usr/bin/demo-app %U\nType=Application\n",
+            encoding="utf-8",
+        )
+        name, exec_cmd, no_display = ToolRegistry._parse_desktop_entry(fake_desktop)
+        assert name == "Demo App"
+        assert exec_cmd == "/usr/bin/demo-app %U"
+        assert no_display is False
 
 
 def test_user_memory_store_auto_capture_and_manage(tmp_path: Path) -> None:
@@ -869,6 +890,8 @@ def test_semantic_router_fast_path_and_llm_fallback() -> None:
     # 1. Độ tin cậy cao -> định tuyến thẳng bằng Semantic Router, KHÔNG gọi LLM
     d_win = gk.analyze("Mở phần mềm Notepad giúp mình")
     assert d_win.routed_by == "semantic_router"
+    assert d_win.router_score is not None and d_win.router_score >= 0.82
+    assert d_win.router_margin is not None and d_win.router_margin >= 0.08
     assert d_win.execution_mode == "direct"
     assert d_win.direct_agent_id == "sysadmin"
     assert mock_llm.chat.call_count == 0
@@ -1267,3 +1290,175 @@ def test_mask_old_tool_observations_keeps_head_tail_and_errors() -> None:
     assert "AssertionError: expected 42 but got 0" in old_obs
     assert "END_MARKER: FAILED tests/test_demo.py EXIT=1" in old_obs
     assert masked[5]["content"] == "fresh output"
+
+
+def test_fastapi_conversation_actions_and_export_contract(guardrails: PermissionGuardrails) -> None:
+    from fastapi.testclient import TestClient
+    from core.conversations import ConversationStore
+    from core.memory import UserMemoryStore
+    from core.rag import LocalKnowledgeRAG
+    from web_ui import LocalAIWebApp, create_app
+
+    web_app = LocalAIWebApp()
+    web_app.guardrails = guardrails
+    mock_orch = MagicMock()
+    mock_orch.llm = MagicMock(model="qwen3:14b")
+    cs = ConversationStore(guardrails.project_root)
+    mock_orch.conversations = cs
+    mock_orch.memory = UserMemoryStore(guardrails.project_root)
+    mock_orch.rag = LocalKnowledgeRAG(guardrails.project_root, enable_dense=False, enable_rerank=False)
+    mock_orch.get_history.return_value = []
+    web_app.orchestrator = mock_orch
+
+    client = TestClient(create_app(web_app))
+
+    # Tạo hội thoại có 2 lượt trao đổi để test đủ Rename, Pin, Unread, Export, Fork, Split, Archive, Delete
+    c1 = cs.get_conversation()
+    cid = c1["id"]
+    cs.append_turn(cid, "Thiết kế API hội thoại", "Đã có FastAPI endpoint.")
+    cs.append_turn(cid, "Thêm submenu Copy Fork Split", "Đã hoàn thiện submenu nổi.")
+
+    # 1. Rename
+    r_rename = client.post("/api/conversations/action", json={"action": "rename", "id": cid, "title": "Menu Hội Thoại"})
+    assert r_rename.status_code == 200
+    assert r_rename.json()["conversation"]["title"] == "Menu Hội Thoại"
+
+    # Rename trống -> 400
+    assert client.post("/api/conversations/action", json={"action": "rename", "id": cid, "title": "   "}).status_code == 400
+
+    # 2. Pin / Unpin
+    r_pin = client.post("/api/conversations/action", json={"action": "pin", "id": cid})
+    assert r_pin.status_code == 200 and r_pin.json()["conversation"]["pinned"] is True
+    r_unpin = client.post("/api/conversations/action", json={"action": "pin", "id": cid})
+    assert r_unpin.status_code == 200 and r_unpin.json()["conversation"]["pinned"] is False
+
+    # 3. Mark Unread -> Select tự động bỏ unread
+    r_unread = client.post("/api/conversations/action", json={"action": "unread", "id": cid})
+    assert r_unread.status_code == 200 and r_unread.json()["conversation"]["unread"] is True
+    r_select = client.post("/api/conversations/action", json={"action": "select", "id": cid})
+    assert r_select.status_code == 200 and r_select.json()["conversation"]["unread"] is False
+
+    # 4. Export Markdown / Text / JSON + 404 khi không tồn tại
+    exp_md = client.get(f"/api/conversations/{cid}/export?format=markdown")
+    assert exp_md.status_code == 200
+    assert "# Menu Hội Thoại" in exp_md.json()["markdown"]
+    assert exp_md.json()["content"] == exp_md.json()["markdown"]
+
+    exp_txt = client.get(f"/api/conversations/{cid}/export?format=text")
+    assert exp_txt.status_code == 200
+    assert "[Bạn]" in exp_txt.json()["content"] and "[LocalAI]" in exp_txt.json()["content"]
+
+    exp_json = client.get(f"/api/conversations/{cid}/export?format=json")
+    assert exp_json.status_code == 200
+    assert exp_json.json()["data"]["id"] == cid
+    assert len(exp_json.json()["data"]["messages"]) == 4
+
+    assert client.get("/api/conversations/nonexistent-id/export").status_code == 404
+
+    # 5. Fork (full & msg_index)
+    r_fork = client.post("/api/conversations/action", json={"action": "fork", "id": cid})
+    assert r_fork.status_code == 200
+    fork_id = r_fork.json()["conversation"]["id"]
+    assert fork_id != cid and len(r_fork.json()["conversation"]["messages"]) == 4
+
+    r_fork_prev = client.post("/api/conversations/action", json={"action": "fork", "id": cid, "msg_index": 1})
+    assert r_fork_prev.status_code == 200
+    assert len(r_fork_prev.json()["conversation"]["messages"]) == 2
+
+    # 6. Split (tách lượt cuối)
+    r_split = client.post("/api/conversations/action", json={"action": "split", "id": cid})
+    assert r_split.status_code == 200
+    split_id = r_split.json()["conversation"]["id"]
+    assert split_id != cid
+    assert len(r_split.json()["conversation"]["messages"]) == 2
+    assert len(cs.get_conversation(cid)["messages"]) == 2
+
+    # 7. Archive / Unarchive + summary archived_count
+    r_arch = client.post("/api/conversations/action", json={"action": "archive", "id": fork_id})
+    assert r_arch.status_code == 200 and r_arch.json()["conversation"]["archived"] is True
+    assert r_arch.json()["summary"]["archived_count"] == 1
+    assert all(item["id"] != fork_id for item in r_arch.json()["summary"]["conversations"])
+
+    r_arch_list = client.get("/api/conversations?archived=1")
+    assert r_arch_list.status_code == 200
+    assert any(item["id"] == fork_id for item in r_arch_list.json()["conversations"])
+
+    r_unarch = client.post(
+        "/api/conversations/action",
+        json={"action": "archive", "id": fork_id, "include_archived": True},
+    )
+    assert r_unarch.status_code == 200 and r_unarch.json()["conversation"]["archived"] is False
+    assert r_unarch.json()["summary"]["archived_count"] == 0
+
+    # 8. Delete (không deadlock RLock & tự chuyển hội thoại sạch sẽ)
+    r_del_active = client.post("/api/conversations/action", json={"action": "delete", "id": fork_id})
+    assert r_del_active.status_code == 200
+    assert r_del_active.json()["conversation"] is not None
+    assert r_del_active.json()["conversation"]["id"] != fork_id
+    assert all(item["id"] != fork_id for item in r_del_active.json()["summary"]["conversations"])
+
+    # 9. Lỗi rõ ràng khi id không tồn tại hoặc action sai
+    assert client.post("/api/conversations/action", json={"action": "pin", "id": "missing"}).status_code == 404
+    assert client.post("/api/conversations/action", json={"action": "unknown", "id": cid}).status_code == 400
+
+
+def test_linux_red_level_guardrails_and_blocked_paths(guardrails: PermissionGuardrails) -> None:
+    red_commands = [
+        "cat /etc/shadow",
+        "ls /boot",
+        "rm -rf /root/data",
+        "echo 1 > /proc/sys/kernel/panic",
+        "ls /sys/class",
+        "mkfs.ext4 /dev/sdb1",
+        "dd if=/dev/zero of=/dev/sda bs=1M",
+        "chmod -R 777 /",
+        "chown -R root:root /etc",
+        "rm --recursive --force /usr",
+    ]
+    for cmd in red_commands:
+        assert guardrails.classify_command(cmd) == RiskLevel.RED, f"Phải chặn Mức Đỏ: {cmd}"
+
+    for blocked_path in ("/etc/passwd", "/boot/grub", "/root/.bashrc", "/proc/cpuinfo", "/sys/kernel"):
+        with pytest.raises(PermissionError):
+            guardrails.assert_readable_path(blocked_path)
+
+
+def test_posix_lifecycle_signals_and_log_handle_cleanup(tmp_path: Path) -> None:
+    import signal
+    import sys
+    from core.process_lifecycle import ScopedProcessGuard
+
+    if sys.platform == "win32":
+        pytest.skip("Chỉ kiểm thử POSIX signals trên Linux/macOS")
+
+    guard = ScopedProcessGuard(tmp_path)
+    out_log = (tmp_path / "stdout.log").open("ab")
+    err_log = (tmp_path / "stderr.log").open("ab")
+    guard._stdout_log = out_log
+    guard._stderr_log = err_log
+
+    orig_term = signal.getsignal(signal.SIGTERM)
+    orig_hup = signal.getsignal(signal.SIGHUP)
+    try:
+        guard.setup()
+        assert signal.getsignal(signal.SIGTERM) is not orig_term
+        assert signal.getsignal(signal.SIGHUP) is not orig_hup
+        guard.shutdown_all()
+        assert out_log.closed is True
+        assert err_log.closed is True
+        assert guard._stdout_log is None
+        assert guard._stderr_log is None
+    finally:
+        signal.signal(signal.SIGTERM, orig_term)
+        signal.signal(signal.SIGHUP, orig_hup)
+
+
+def test_crew1_linux_sys_info_uses_sys_executable(guardrails: PermissionGuardrails) -> None:
+    import sys
+
+    hm = HandoffManager(guardrails)
+    reg = ToolRegistry(guardrails, hm)
+    os_info = json.loads(reg.tool_sys_info_readonly("os"))
+    assert os_info["python_executable"] == sys.executable
+    py_ver = reg.tool_sys_info_readonly("python")
+    assert "Python 3." in py_ver

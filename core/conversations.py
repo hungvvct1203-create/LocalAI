@@ -34,7 +34,7 @@ class ConversationStore:
     def __init__(self, workspace_root: Path, legacy_history_jsonl: Path | None = None) -> None:
         self.file_path = (workspace_root / "conversations.json").resolve()
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._data: dict[str, Any] = self._load_or_init(legacy_history_jsonl)
 
     def _load_or_init(self, legacy_jsonl: Path | None) -> dict[str, Any]:
@@ -360,8 +360,14 @@ class ConversationStore:
             elif self._data.get("active_id") == conv_id:
                 visible = [c for c in self._data["conversations"] if not c.get("archived")]
                 self._data["active_id"] = (visible[0] if visible else self._data["conversations"][0])["id"]
+            active_conv = self._find_unlocked(self._data["active_id"])
+            if active_conv is None:
+                active_conv = self._data["conversations"][0]
+                self._data["active_id"] = active_conv["id"]
+            if active_conv.get("unread"):
+                active_conv["unread"] = False
             self._save_unlocked()
-            return self.get_conversation(self._data["active_id"])
+            return copy.deepcopy(active_conv)
 
     def export_markdown(self, conv_id: str) -> str:
         with self._lock:
@@ -373,3 +379,23 @@ class ConversationStore:
                 speaker = "Bạn" if m.get("role") == "user" else "LocalAI"
                 lines.append(f"### {speaker}\n{m.get('content', '')}\n")
             return "\n".join(lines).strip()
+
+    def export_text(self, conv_id: str) -> str:
+        with self._lock:
+            conv = self._find_unlocked(conv_id)
+            if not conv:
+                return ""
+            lines = [conv["title"], "=" * max(12, len(conv["title"])), ""]
+            for m in conv.get("messages", []):
+                speaker = "Bạn" if m.get("role") == "user" else "LocalAI"
+                lines.append(f"[{speaker}]")
+                lines.append(str(m.get("content", "")))
+                lines.append("")
+            return "\n".join(lines).strip()
+
+    def export_json(self, conv_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            conv = self._find_unlocked(conv_id)
+            if not conv:
+                return None
+            return copy.deepcopy(conv)

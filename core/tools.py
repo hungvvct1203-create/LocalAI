@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import requests
 
-from core.guardrails import PermissionGuardrails
+from core.guardrails import PermissionGuardrails, RiskLevel
 from core.handoff import HandoffManager
 from core.rag import LocalKnowledgeRAG
 
@@ -111,13 +111,13 @@ class ToolRegistry:
 
         self._register(
             name="sys_info_readonly",
-            description="Khảo sát thông tin máy Windows chỉ đọc (OS, Python, danh sách winget/pip).",
+            description="Khảo sát thông tin máy chỉ đọc (OS, Python, danh sách gói hệ thống/pip).",
             parameters={
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "enum": ["os", "python", "winget_list", "pip_list"],
+                        "enum": ["os", "python", "winget_list", "packages", "pip_list"],
                         "default": "os",
                     }
                 },
@@ -128,8 +128,9 @@ class ToolRegistry:
         self._register(
             name="find_windows_app",
             description=(
-                "Tìm đường dẫn thật của phần mềm hoặc shortcut (.lnk / .exe) đã cài trên máy Windows này "
-                "(quét Desktop, Start Menu, AppData\\Local\\Programs, Registry App Paths, PATH). "
+                "Tìm đường dẫn hoặc launcher thật của phần mềm đã cài trên máy (đa nền tảng). "
+                "Trên Linux: quét /usr/share/applications/*.desktop, ~/.local/share/applications, Flatpak, Snap và PATH. "
+                "Trên Windows: quét Desktop, Start Menu, AppData\\Local\\Programs, Registry App Paths và PATH. "
                 "BẮT BUỘC gọi công cụ này trước khi mở bất kỳ phần mềm nào trên máy."
             ),
             parameters={
@@ -137,7 +138,7 @@ class ToolRegistry:
                 "properties": {
                     "app_name": {
                         "type": "string",
-                        "description": "Tên phần mềm cần tìm, ví dụ: 'arduino', 'gemini', 'ubuntu', 'localsend', 'edge'",
+                        "description": "Tên phần mềm cần tìm, ví dụ: 'chrome', 'firefox', 'code', 'arduino', 'vlc'",
                     }
                 },
                 "required": ["app_name"],
@@ -147,7 +148,7 @@ class ToolRegistry:
 
         self._register(
             name="run_yellow_batch",
-            description="Chạy chuỗi lệnh setup PowerShell/CLI theo cơ chế Duyệt theo lô (Mức Vàng). Dừng ngay nếu 1 lệnh lỗi.",
+            description="Chạy chuỗi lệnh setup Bash/PowerShell/CLI theo cơ chế Duyệt theo lô (Mức Vàng). Dừng ngay nếu 1 lệnh lỗi.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -340,26 +341,181 @@ class ToolRegistry:
                     "version": platform.version(),
                     "machine": platform.machine(),
                     "python": sys.version,
+                    "python_executable": sys.executable,
                 },
                 ensure_ascii=False,
             )
         if query == "python":
-            res = self.guardrails.run_sandbox_command("python --version")
-            return res.stdout_truncated or res.stderr_truncated
-        if query == "winget_list":
-            res = self.guardrails.run_sandbox_command("winget list")
-            return res.stdout_truncated or res.stderr_truncated
+            res = subprocess.run(
+                [sys.executable, "--version"],
+                cwd=str(self.guardrails.sandbox_root),
+                env=self.guardrails.build_sanitized_env(),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            out = self.guardrails.truncate_terminal_output((res.stdout or res.stderr).strip())
+            return out or f"Python {sys.version}"
+        if query in ("winget_list", "packages"):
+            if sys.platform == "win32":
+                res = self.guardrails.run_sandbox_command("winget list")
+                return res.stdout_truncated or res.stderr_truncated
+            sections: list[str] = []
+            clean_env = self.guardrails.build_sanitized_env()
+            for label, cmd in (
+                ("Flatpak", ["flatpak", "list", "--app", "--columns=name,application"]),
+                ("Snap", ["snap", "list"]),
+                ("DPKG", ["dpkg-query", "-W", "-f=${Package}\t${Version}\n"]),
+            ):
+                if shutil.which(cmd[0]):
+                    try:
+                        proc = subprocess.run(cmd, env=clean_env, capture_output=True, text=True, timeout=20)
+                        if proc.returncode == 0 and proc.stdout.strip():
+                            text = self.guardrails.truncate_terminal_output(proc.stdout.strip())
+                            sections.append(f"=== {label} ===\n{text}")
+                    except Exception:
+                        continue
+            return "\n\n".join(sections) if sections else "Không tìm thấy dữ liệu gói phần mềm trên Linux."
         if query == "pip_list":
-            res = self.guardrails.run_sandbox_command("pip list")
-            return res.stdout_truncated or res.stderr_truncated
+            res = subprocess.run(
+                [sys.executable, "-m", "pip", "list"],
+                cwd=str(self.guardrails.sandbox_root),
+                env=self.guardrails.build_sanitized_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return self.guardrails.truncate_terminal_output(res.stdout or res.stderr)
         return "Không tìm thấy dữ liệu xác thực"
 
+    @staticmethod
+    def _parse_desktop_entry(desktop_path: Path) -> tuple[str, str, bool]:
+        """Đọc Name, Exec, NoDisplay từ tệp .desktop trên Linux."""
+        name = desktop_path.stem
+        exec_cmd = ""
+        no_display = False
+        in_main = False
+        try:
+            for raw_line in desktop_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    in_main = line == "[Desktop Entry]"
+                    continue
+                if not in_main or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k == "Name" and name == desktop_path.stem:
+                    name = v
+                elif k == "Exec" and not exec_cmd:
+                    exec_cmd = v
+                elif k == "NoDisplay":
+                    no_display = v.lower() == "true"
+        except OSError:
+            pass
+        return name, exec_cmd, no_display
+
+    def _find_linux_app(self, app_name: str, tokens: list[str]) -> str:
+        needle = app_name.strip().lower()
+
+        def _matches(label: str) -> bool:
+            low = label.lower()
+            return needle in low or (bool(tokens) and all(tok in low for tok in tokens))
+
+        found: list[str] = []
+        seen: set[str] = set()
+
+        def _add(kind: str, entry: str) -> None:
+            key = entry.lower()
+            if key not in seen:
+                seen.add(key)
+                found.append(f"[{kind}] {entry}")
+
+        # 1. Quét *.desktop chuẩn Linux (system, user, Flatpak, Snap)
+        desktop_dirs = [
+            Path("/usr/share/applications"),
+            Path("/usr/local/share/applications"),
+            Path.home() / ".local" / "share" / "applications",
+            Path("/var/lib/flatpak/exports/share/applications"),
+            Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+            Path("/var/lib/snapd/desktop/applications"),
+        ]
+        for root in desktop_dirs:
+            try:
+                if not root.exists():
+                    continue
+                for p in sorted(root.glob("*.desktop")):
+                    name, exec_cmd, _no_display = self._parse_desktop_entry(p)
+                    if _matches(f"{p.stem} {name} {exec_cmd}"):
+                        detail = f"{name} -> {p}"
+                        if exec_cmd:
+                            detail += f" (Exec: {exec_cmd})"
+                        _add("Desktop", detail)
+                        if len(found) >= 12:
+                            break
+            except OSError:
+                continue
+
+        clean_env = self.guardrails.build_sanitized_env()
+
+        # 2. Quét ứng dụng Flatpak
+        if shutil.which("flatpak"):
+            try:
+                proc = subprocess.run(
+                    ["flatpak", "list", "--app", "--columns=name,application"],
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        parts = [c.strip() for c in line.split("\t") if c.strip()]
+                        if parts and _matches(" ".join(parts)):
+                            label = f"{parts[0]} ({parts[1]})" if len(parts) > 1 else parts[0]
+                            _add("Flatpak", label)
+            except Exception:
+                pass
+
+        # 3. Quét ứng dụng Snap
+        if shutil.which("snap"):
+            try:
+                proc = subprocess.run(
+                    ["snap", "list"],
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines()[1:]:
+                        cols = line.split()
+                        if cols and _matches(cols[0]):
+                            _add("Snap", cols[0])
+            except Exception:
+                pass
+
+        # 4. Quét PATH
+        which_hit = shutil.which(needle)
+        if which_hit:
+            _add("PATH", which_hit)
+
+        if not found:
+            return f"Không tìm thấy phần mềm '{app_name}' cài đặt trên máy."
+        return "\n".join(found[:10])
+
     def tool_find_windows_app(self, app_name: str) -> str:
-        """Quét chỉ-đọc các vị trí thật trên Windows để lấy đúng đường dẫn .lnk / .exe (không đoán mò)."""
+        """Quét chỉ-đọc các vị trí thật trên máy (Linux .desktop/Flatpak/Snap/PATH hoặc Windows .lnk/.exe/Registry)."""
         needle = app_name.strip().lower()
         if not needle:
             return "Tên ứng dụng trống."
         tokens = [t for t in needle.replace("-", " ").replace("_", " ").split() if t]
+
+        if sys.platform != "win32":
+            return self._find_linux_app(app_name, tokens)
 
         def _matches(label: str) -> bool:
             low = label.lower()
@@ -474,7 +630,14 @@ class ToolRegistry:
 
     def tool_run_sandbox_pytest(self, target: str = ".") -> str:
         resolved = self.guardrails.assert_in_sandbox(target)
-        res = self.guardrails.run_sandbox_command(f"pytest \"{resolved}\"")
+        res = self.guardrails._execute_and_log(
+            [sys.executable, "-m", "pytest", str(resolved)],
+            cwd=self.guardrails.sandbox_root,
+            env=self.guardrails.build_sanitized_env(),
+            risk=RiskLevel.GREEN,
+            timeout_sec=120,
+            use_shell=False,
+        )
         return (
             f"EXIT: {res.returncode}\nSTDOUT:\n{res.stdout_truncated}\n"
             f"STDERR:\n{res.stderr_truncated}\nLOG: {res.full_log_path}"

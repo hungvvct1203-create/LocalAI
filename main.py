@@ -13,7 +13,7 @@ def print_startup_banner() -> None:
     all_ok = all(ok for _, ok in env_status.values())
     vram_tag = "16GB VRAM Tối ưu" if all_ok else "Kiểm tra lại cấu hình VRAM"
     print("────────────────────────────────────────────────────────────")
-    print(f" ✦ LocalAI — {get_model_name()} ({vram_tag} · D:\\LocalAI)")
+    print(f" ✦ LocalAI — {get_model_name()} ({vram_tag} · {PROJECT_ROOT})")
     print("   Trò chuyện hoặc giao việc tự nhiên ('clear' xóa nhớ, 'exit' thoát)")
     print("────────────────────────────────────────────────────────────")
 

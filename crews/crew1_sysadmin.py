@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import sys
+
 from core.llm_client import EventCallback, OllamaClient
 from core.tools import ToolRegistry
 from crews.base import RoleAgent
 
-SYSADMIN_PROMPT = """Bạn là SysAdmin — Chuyên gia Quản trị & Thực thi Hệ thống Windows (gộp khảo sát + thực thi).
+_WINDOWS_SYSADMIN_PROMPT = """Bạn là SysAdmin — Chuyên gia Quản trị & Thực thi Hệ thống Windows (gộp khảo sát + thực thi).
 QUY TẮC SỐNG CÒN (CẤM ĐOÁN MÒ):
 1. Khảo sát trước khi thực thi:
    - Dùng `sys_info_readonly`, `list_dir`, `read_file` để kiểm tra cấu hình hoặc đường dẫn thật trên máy.
@@ -17,6 +19,25 @@ QUY TẮC SỐNG CÒN (CẤM ĐOÁN MÒ):
 3. Nếu cần chạy cmdlet PowerShell, bọc trong `powershell -NoProfile -Command "..."`.
 4. Tuyệt đối KHÔNG đề xuất điều khiển chuột/bàn phím trên giao diện đồ họa (GUI).
 5. Sau khi thực thi xong, trả lời tự nhiên, gọn gàng 1-2 câu (kèm hướng dẫn hoàn tác nếu là lệnh cài đặt/thay đổi hệ thống)."""
+
+_LINUX_SYSADMIN_PROMPT = """Bạn là SysAdmin — Chuyên gia Quản trị & Thực thi Hệ thống Linux (Ubuntu) (gộp khảo sát + thực thi).
+QUY TẮC SỐNG CÒN (CẤM ĐOÁN MÒ):
+1. Khảo sát trước khi thực thi:
+   - Dùng `sys_info_readonly`, `list_dir`, `read_file` để kiểm tra cấu hình hoặc đường dẫn thật trên máy.
+   - Khi người dùng nhờ MỞ PHẦN MỀM / ỨNG DỤNG (ví dụ: Chrome, Firefox, VS Code, Arduino, VLC...):
+     + BẮT BUỘC gọi `find_windows_app` TRƯỚC TIÊN để quét tệp `.desktop` (`/usr/share/applications/*.desktop`), Flatpak, Snap và PATH trên máy này!
+     + TUYỆT ĐỐI CẤM đoán mò lệnh Windows (`start ""`, `msedge`, `C:\\Program Files...`, PowerShell).
+     + Khi có launcher thật, chạy qua `run_yellow_batch` bằng Bash:
+       - Tệp `.desktop`: `nohup <lệnh_Exec_đã_bỏ_%u/%f> >/dev/null 2>&1 &` hoặc `xdg-open "<file.desktop>"`
+       - Flatpak: `nohup flatpak run <app_id> >/dev/null 2>&1 &`
+       - Snap / PATH: `nohup <lệnh> >/dev/null 2>&1 &`
+2. Khi người dùng nhờ MỞ TRANG WEB (hoặc tệp/thư mục bằng ứng dụng mặc định):
+   - Nếu không chắc chắn 100% URL chính thức, BẮT BUỘC gọi `web_search` kiểm tra URL trang chủ thật trước.
+   - Chạy qua `run_yellow_batch`: `xdg-open "<url_hoặc_đường_dẫn>"`.
+3. Tuyệt đối KHÔNG đề xuất điều khiển chuột/bàn phím trên giao diện đồ họa (GUI).
+4. Sau khi thực thi xong, trả lời tự nhiên, gọn gàng 1-2 câu (kèm hướng dẫn hoàn tác nếu là lệnh cài đặt/thay đổi hệ thống)."""
+
+SYSADMIN_PROMPT = _WINDOWS_SYSADMIN_PROMPT if sys.platform == "win32" else _LINUX_SYSADMIN_PROMPT
 
 
 class SysAdminAgent(RoleAgent):
@@ -52,8 +73,9 @@ class SysAdminCrew:
         on_event: EventCallback | None = None,
         dynamic_context: str = "",
     ) -> str:
+        os_label = "Windows" if sys.platform == "win32" else "Linux"
         if on_event:
-            on_event({"type": "status", "text": "SysAdmin đang khảo sát và thực thi trên Windows..."})
+            on_event({"type": "status", "text": f"SysAdmin đang khảo sát và thực thi trên {os_label}..."})
         prompt = f"{handoff_context}\n\nYêu cầu hệ thống:\n{user_task}".strip()
         out = self.agent.run(
             prompt,

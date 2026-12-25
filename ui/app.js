@@ -13,9 +13,11 @@
   const convList = document.getElementById("convList");
   const idleSectionLabel = document.getElementById("idleSectionLabel");
   const filterArchivedBtn = document.getElementById("filterArchivedBtn");
+  const archivedCountBadge = document.getElementById("archivedCountBadge");
   const showMoreBtn = document.getElementById("showMoreBtn");
 
   const convContextMenu = document.getElementById("convContextMenu");
+  const ctxSubmenu = document.getElementById("ctxSubmenu");
   const ctxPinLabel = document.getElementById("ctxPinLabel");
   const ctxUnreadLabel = document.getElementById("ctxUnreadLabel");
   const ctxArchiveLabel = document.getElementById("ctxArchiveLabel");
@@ -66,21 +68,61 @@
   let activeConversationId = null;
   let allConversations = [];
   let includeArchived = false;
+  let archivedCount = 0;
   let showAllIdle = false;
   let searchQuery = "";
   let contextTargetConv = null;
+  let activeSubmenuAction = null;
+  let submenuCloseTimer = null;
 
   // Back / Forward navigation stack
   let navStack = [];
   let navIndex = -1;
 
-  function showToast(text) {
+  function showToast(text, isError = false) {
     toastMsg.textContent = text;
+    toastMsg.classList.toggle("is-error", Boolean(isError));
     toastMsg.hidden = false;
     clearTimeout(showToast._timer);
     showToast._timer = setTimeout(() => {
       toastMsg.hidden = true;
-    }, 2200);
+    }, isError ? 3400 : 2200);
+  }
+
+  async function extractErrorMessage(res) {
+    try {
+      const data = await res.json();
+      if (data && data.error) return String(data.error);
+    } catch {}
+    return `HTTP ${res.status}`;
+  }
+
+  async function copyTextToClipboard(text) {
+    const value = String(text ?? "");
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(value);
+        return true;
+      } catch {
+        // Fallback below when clipboard API is blocked (HTTP / unfocused tab / permission denied)
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.top = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
   }
 
   function escapeHtml(str) {
@@ -220,6 +262,7 @@
     const li = document.createElement("li");
     li.className = "conv-item" +
       (c.id === activeConversationId ? " is-active" : "") +
+      (c.unread ? " is-unread" : "") +
       (c.archived ? " is-archived" : "");
     li.dataset.id = c.id;
 
@@ -241,6 +284,9 @@
       `<button type="button" class="row-act-btn act-archive" title="${c.archived ? "Bỏ lưu trữ" : "Archive (Ctrl+Alt+A)"}">` +
         `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>` +
       `</button>` +
+      `<button type="button" class="row-act-btn act-delete" title="Xóa hội thoại">` +
+        `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>` +
+      `</button>` +
       `<button type="button" class="row-act-btn act-more" title="Tùy chọn hội thoại">` +
         `<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><circle cx="12" cy="5" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="19" r="1.7"/></svg>` +
       `</button>`;
@@ -259,6 +305,11 @@
     actions.querySelector(".act-archive").addEventListener("click", (e) => {
       e.stopPropagation();
       runConvAction("archive", { id: c.id });
+    });
+
+    actions.querySelector(".act-delete").addEventListener("click", (e) => {
+      e.stopPropagation();
+      runConvAction("delete", { id: c.id });
     });
 
     actions.querySelector(".act-more").addEventListener("click", (e) => {
@@ -280,6 +331,10 @@
 
     idleSectionLabel.textContent = includeArchived ? "Idle & Archived" : "Idle";
     filterArchivedBtn.classList.toggle("is-active", includeArchived);
+    if (archivedCountBadge) {
+      archivedCountBadge.textContent = String(archivedCount);
+      archivedCountBadge.hidden = archivedCount === 0;
+    }
 
     convList.innerHTML = "";
     const visibleIdle = showAllIdle ? idle : idle.slice(0, INITIAL_VISIBLE_IDLE);
@@ -295,15 +350,23 @@
   }
 
   async function refreshConversations() {
-    const url = `/api/conversations?archived=${includeArchived ? "1" : "0"}&q=${encodeURIComponent(searchQuery)}`;
-    const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) return;
-    const data = await res.json();
-    allConversations = data.conversations || [];
-    if (!activeConversationId) {
-      activeConversationId = data.active_id || (allConversations[0] && allConversations[0].id);
+    try {
+      const url = `/api/conversations?archived=${includeArchived ? "1" : "0"}&q=${encodeURIComponent(searchQuery)}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) {
+        showToast(`Không tải được danh sách hội thoại (${await extractErrorMessage(res)})`, true);
+        return;
+      }
+      const data = await res.json();
+      allConversations = data.conversations || [];
+      archivedCount = Number(data.archived_count || 0);
+      if (!activeConversationId) {
+        activeConversationId = data.active_id || (allConversations[0] && allConversations[0].id);
+      }
+      renderConversationLists();
+    } catch (err) {
+      showToast(`Lỗi kết nối khi tải hội thoại: ${err.message}`, true);
     }
-    renderConversationLists();
   }
 
   function renderMessagesForConversation(conv) {
@@ -335,57 +398,218 @@
 
   async function selectConversation(cid, recordHistory = true) {
     if (!cid || isBusy) return;
-    const res = await fetch("/api/conversations/action", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "select", id: cid, include_archived: includeArchived }),
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data.conversation) {
-      renderMessagesForConversation(data.conversation);
-      if (recordHistory) pushNavHistory(data.conversation.id);
-    }
-    if (data.summary) {
-      allConversations = data.summary.conversations || [];
-      renderConversationLists();
+    try {
+      const res = await fetch("/api/conversations/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "select",
+          id: cid,
+          include_archived: includeArchived,
+          q: searchQuery,
+        }),
+      });
+      if (!res.ok) {
+        showToast(`Không mở được hội thoại (${await extractErrorMessage(res)})`, true);
+        return;
+      }
+      const data = await res.json();
+      if (data.conversation) {
+        renderMessagesForConversation(data.conversation);
+        if (recordHistory) pushNavHistory(data.conversation.id);
+      }
+      if (data.summary) {
+        allConversations = data.summary.conversations || [];
+        archivedCount = Number(data.summary.archived_count || 0);
+        renderConversationLists();
+      }
+    } catch (err) {
+      showToast(`Lỗi kết nối khi mở hội thoại: ${err.message}`, true);
     }
   }
 
   async function runConvAction(action, extra = {}) {
     closeContextMenu();
-    const res = await fetch("/api/conversations/action", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action, include_archived: includeArchived, ...extra }),
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data.summary) {
-      allConversations = data.summary.conversations || [];
-    }
-    if (action === "new" || action === "fork" || action === "split" || action === "delete") {
-      if (data.conversation) {
-        renderMessagesForConversation(data.conversation);
-        pushNavHistory(data.conversation.id);
+    const targetId = extra.id;
+    const prevActiveId = activeConversationId;
+    try {
+      const res = await fetch("/api/conversations/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          include_archived: includeArchived,
+          q: searchQuery,
+          ...extra,
+        }),
+      });
+      if (!res.ok) {
+        showToast(`Thao tác ${action} thất bại: ${await extractErrorMessage(res)}`, true);
+        return null;
       }
-    } else if (data.conversation && data.conversation.id === activeConversationId) {
-      if (data.conversation.archived && !includeArchived) {
-        const nextId = data.summary?.active_id;
-        if (nextId) await selectConversation(nextId, true);
-      } else {
-        activeConvTitle.textContent = data.conversation.title;
+      const data = await res.json();
+      if (data.summary) {
+        allConversations = data.summary.conversations || [];
+        archivedCount = Number(data.summary.archived_count || 0);
       }
-    }
-    renderConversationLists();
+      const updated = data.conversation || null;
+      if (action === "new" || action === "fork" || action === "split") {
+        if (updated) {
+          renderMessagesForConversation(updated);
+          pushNavHistory(updated.id);
+        }
+      } else if (action === "delete") {
+        if (updated && (targetId === prevActiveId || updated.id !== prevActiveId)) {
+          renderMessagesForConversation(updated);
+          pushNavHistory(updated.id);
+        }
+      } else if (updated && updated.id === activeConversationId) {
+        if (updated.archived && !includeArchived) {
+          const nextId = data.summary?.active_id;
+          if (nextId && nextId !== updated.id) {
+            await selectConversation(nextId, true);
+          } else {
+            await runConvAction("new");
+          }
+        } else {
+          activeConvTitle.textContent = updated.title;
+        }
+      }
+      renderConversationLists();
 
-    if (action === "fork") showToast("Đã tách nhánh hội thoại (Fork)");
-    if (action === "split") showToast("Đã tách sang hội thoại mới (Split)");
-    if (action === "archive") showToast("Đã cập nhật lưu trữ (Archive)");
-    if (action === "pin") showToast("Đã cập nhật ghim (Pin)");
+      if (action === "rename") showToast("Đã đổi tên hội thoại");
+      if (action === "pin") showToast(updated?.pinned ? "Đã ghim hội thoại" : "Đã bỏ ghim hội thoại");
+      if (action === "unread") showToast(updated?.unread ? "Đã đánh dấu chưa đọc" : "Đã đánh dấu đã đọc");
+      if (action === "fork") showToast("Đã tách nhánh hội thoại (Fork)");
+      if (action === "split") {
+        if (extra._toastOverride) {
+          showToast(extra._toastOverride);
+        } else {
+          showToast("Đã tách sang hội thoại mới (Split)");
+        }
+      }
+      if (action === "archive") {
+        showToast(updated?.archived ? "Đã lưu trữ hội thoại" : "Đã khôi phục hội thoại khỏi lưu trữ");
+      }
+      if (action === "delete") showToast("Đã xóa hội thoại");
+      return data;
+    } catch (err) {
+      showToast(`Lỗi kết nối khi thực hiện ${action}: ${err.message}`, true);
+      return null;
+    }
   }
 
-  /* --- Context Menu (Rename, Pin, Mark Unread, Copy, Fork, Split, Archive, Delete) --- */
+  /* --- Context Menu & Submenus (Rename, Pin, Mark Unread, Copy, Fork, Split, Archive, Delete) --- */
+  function hideSubmenu() {
+    clearTimeout(submenuCloseTimer);
+    activeSubmenuAction = null;
+    if (ctxSubmenu) {
+      ctxSubmenu.hidden = true;
+      ctxSubmenu.innerHTML = "";
+    }
+    convContextMenu.querySelectorAll(".has-submenu").forEach((el) => {
+      el.classList.remove("is-submenu-open");
+      el.setAttribute("aria-expanded", "false");
+    });
+  }
+
+  function scheduleHideSubmenu() {
+    clearTimeout(submenuCloseTimer);
+    submenuCloseTimer = setTimeout(hideSubmenu, 140);
+  }
+
+  function buildSubmenuItems(action, conv) {
+    const count = Number(conv.message_count || 0);
+    if (action === "copy") {
+      return [
+        { subAction: "copy-markdown", label: "Copy Markdown", hint: "Định dạng # tiêu đề & nội dung" },
+        { subAction: "copy-text", label: "Copy Text", hint: "Văn bản thuần dễ dán" },
+        { subAction: "copy-json", label: "Copy JSON", hint: "Dữ liệu cấu trúc đầy đủ" },
+        { subAction: "copy-title", label: "Copy Title", hint: "Chỉ sao chép tiêu đề" },
+        { divider: true },
+        { subAction: "export-md", label: "Export .md file", hint: "Tải xuống tệp Markdown" },
+      ];
+    }
+    if (action === "fork") {
+      const canForkPrev = count >= 4;
+      return [
+        { subAction: "fork-full", label: "Fork toàn bộ", hint: `${count} tin nhắn` },
+        {
+          subAction: "fork-prev",
+          label: "Fork đến lượt trước",
+          hint: canForkPrev ? "Bỏ lượt trao đổi cuối" : "Cần ít nhất 2 lượt",
+          disabled: !canForkPrev,
+        },
+      ];
+    }
+    if (action === "split") {
+      const canSplitTurns = count > 2;
+      return [
+        {
+          subAction: "split-last",
+          label: "Tách lượt cuối",
+          hint: canSplitTurns ? "Chuyển cặp cuối sang mới" : (count === 0 ? "Hội thoại trống" : "Chỉ có 1 lượt — tạo bản tách"),
+          disabled: count === 0,
+        },
+        {
+          subAction: "split-half",
+          label: "Tách đôi (50/50)",
+          hint: canSplitTurns ? "Chia đều theo lượt trao đổi" : "Cần ít nhất 2 lượt",
+          disabled: !canSplitTurns,
+        },
+      ];
+    }
+    return [];
+  }
+
+  function openSubmenu(action, anchorBtn) {
+    if (!contextTargetConv || !ctxSubmenu) return;
+    clearTimeout(submenuCloseTimer);
+    if (activeSubmenuAction === action && !ctxSubmenu.hidden) return;
+
+    const items = buildSubmenuItems(action, contextTargetConv);
+    if (!items.length) return;
+
+    convContextMenu.querySelectorAll(".has-submenu").forEach((el) => {
+      const isMatch = el === anchorBtn;
+      el.classList.toggle("is-submenu-open", isMatch);
+      el.setAttribute("aria-expanded", String(isMatch));
+    });
+
+    activeSubmenuAction = action;
+    ctxSubmenu.innerHTML = items.map((it) => {
+      if (it.divider) return `<div class="ctx-divider"></div>`;
+      return (
+        `<button type="button" class="ctx-item" data-sub-action="${it.subAction}"${it.disabled ? " disabled" : ""}>` +
+          `<span class="ctx-sub-stack">` +
+            `<span>${escapeHtml(it.label)}</span>` +
+            (it.hint ? `<span class="ctx-sub-hint">${escapeHtml(it.hint)}</span>` : "") +
+          `</span>` +
+        `</button>`
+      );
+    }).join("");
+
+    ctxSubmenu.hidden = false;
+    ctxSubmenu.style.left = "0px";
+    ctxSubmenu.style.top = "0px";
+
+    const anchorRect = anchorBtn.getBoundingClientRect();
+    const subRect = ctxSubmenu.getBoundingClientRect();
+    const subW = subRect.width || 216;
+    const subH = subRect.height || 140;
+
+    let left = anchorRect.right + 4;
+    if (left + subW > window.innerWidth - 10) {
+      left = Math.max(8, anchorRect.left - subW - 4);
+    }
+    let top = anchorRect.top - 4;
+    if (top + subH > window.innerHeight - 10) {
+      top = Math.max(8, window.innerHeight - subH - 10);
+    }
+    ctxSubmenu.style.left = `${left}px`;
+    ctxSubmenu.style.top = `${top}px`;
+  }
+
   function openContextMenu(conv, x, y, rowEl) {
     closeContextMenu();
     contextTargetConv = conv;
@@ -396,8 +620,9 @@
     ctxArchiveLabel.textContent = conv.archived ? "Unarchive" : "Archive";
 
     convContextMenu.hidden = false;
-    const menuW = 228;
-    const menuH = 290;
+    const menuRect = convContextMenu.getBoundingClientRect();
+    const menuW = menuRect.width || 228;
+    const menuH = menuRect.height || 290;
     const left = Math.min(x, window.innerWidth - menuW - 10);
     const top = Math.min(y, window.innerHeight - menuH - 10);
     convContextMenu.style.left = Math.max(8, left) + "px";
@@ -405,8 +630,10 @@
   }
 
   function closeContextMenu() {
+    hideSubmenu();
     convContextMenu.hidden = true;
     document.querySelectorAll(".conv-item.menu-open").forEach((el) => el.classList.remove("menu-open"));
+    contextTargetConv = null;
   }
 
   function startInlineRename(conv) {
@@ -443,7 +670,122 @@
     input.addEventListener("blur", commit);
   }
 
+  async function handleCopySubAction(subAction, target) {
+    closeContextMenu();
+    if (subAction === "copy-title") {
+      const ok = await copyTextToClipboard(target.title || "");
+      showToast(ok ? "Đã sao chép tiêu đề hội thoại" : "Trình duyệt chặn sao chép clipboard", !ok);
+      return;
+    }
+    const fmt = subAction === "copy-text"
+      ? "text"
+      : subAction === "copy-json"
+        ? "json"
+        : "markdown";
+    try {
+      const res = await fetch(`/api/conversations/${encodeURIComponent(target.id)}/export?format=${fmt}`, {
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        showToast(`Xuất hội thoại thất bại: ${await extractErrorMessage(res)}`, true);
+        return;
+      }
+      const data = await res.json();
+      const content = String(data.content ?? data.markdown ?? "");
+      if (subAction === "export-md") {
+        const safeName = (target.title || "conversation")
+          .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+          .trim()
+          .slice(0, 60) || "conversation";
+        const blob = new Blob([content || `# ${target.title || "Hội thoại"}\n`], {
+          type: "text/markdown;charset=utf-8",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${safeName}.md`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast("Đã xuất tệp Markdown (.md)");
+        return;
+      }
+      const ok = await copyTextToClipboard(content || target.title || "");
+      const label = fmt === "json" ? "JSON" : fmt === "text" ? "văn bản" : "Markdown";
+      showToast(ok ? `Đã sao chép ${label} hội thoại` : "Trình duyệt chặn sao chép clipboard", !ok);
+    } catch (err) {
+      showToast(`Lỗi khi sao chép hội thoại: ${err.message}`, true);
+    }
+  }
+
+  convContextMenu.addEventListener("mouseover", (e) => {
+    const btn = e.target.closest(".ctx-item");
+    if (!btn || !contextTargetConv) return;
+    if (btn.classList.contains("has-submenu")) {
+      openSubmenu(btn.dataset.action, btn);
+    } else {
+      scheduleHideSubmenu();
+    }
+  });
+
+  convContextMenu.addEventListener("mouseleave", () => {
+    scheduleHideSubmenu();
+  });
+
+  if (ctxSubmenu) {
+    ctxSubmenu.addEventListener("mouseenter", () => {
+      clearTimeout(submenuCloseTimer);
+    });
+    ctxSubmenu.addEventListener("mouseleave", () => {
+      scheduleHideSubmenu();
+    });
+    ctxSubmenu.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const btn = e.target.closest(".ctx-item");
+      if (!btn || btn.disabled || !contextTargetConv) return;
+      const subAction = btn.dataset.subAction;
+      const target = contextTargetConv;
+      const count = Number(target.message_count || 0);
+
+      if (subAction.startsWith("copy-") || subAction === "export-md") {
+        await handleCopySubAction(subAction, target);
+      } else if (subAction === "fork-full") {
+        await runConvAction("fork", { id: target.id });
+      } else if (subAction === "fork-prev") {
+        if (count < 4) {
+          showToast("Hội thoại cần ít nhất 2 lượt trao đổi để rẽ nhánh trước đó.", true);
+          return;
+        }
+        await runConvAction("fork", { id: target.id, msg_index: Math.max(1, count - 3) });
+      } else if (subAction === "split-last") {
+        if (count === 0) {
+          showToast("Hội thoại trống, chưa có tin nhắn để tách (Split).", true);
+          return;
+        }
+        const msg = count <= 2
+          ? "Hội thoại chỉ có 1 lượt — đã tách bản sao sang hội thoại mới."
+          : "Đã tách lượt cuối sang hội thoại mới (Split).";
+        await runConvAction("split", { id: target.id, _toastOverride: msg });
+      } else if (subAction === "split-half") {
+        if (count <= 2) {
+          showToast("Hội thoại cần ít nhất 2 lượt trao đổi để tách đôi.", true);
+          return;
+        }
+        let cut = Math.floor(count / 2);
+        if (cut % 2 === 1) cut += 1;
+        cut = Math.max(2, Math.min(count - 2, cut));
+        await runConvAction("split", {
+          id: target.id,
+          msg_index: cut,
+          _toastOverride: "Đã tách đôi hội thoại (Split 50/50).",
+        });
+      }
+    });
+  }
+
   convContextMenu.addEventListener("click", async (e) => {
+    e.stopPropagation();
     const btn = e.target.closest(".ctx-item");
     if (!btn || !contextTargetConv) return;
     const act = btn.dataset.action;
@@ -451,30 +793,39 @@
 
     if (act === "rename") {
       startInlineRename(target);
-    } else if (act === "copy") {
-      closeContextMenu();
-      const res = await fetch(`/api/conversations/${encodeURIComponent(target.id)}/export`);
-      const data = await res.json();
-      await navigator.clipboard.writeText(data.markdown || target.title);
-      showToast("Đã sao chép toàn bộ nội dung hội thoại");
+    } else if (act === "copy" || act === "fork" || act === "split") {
+      openSubmenu(act, btn);
     } else {
       await runConvAction(act, { id: target.id });
     }
   });
 
   window.addEventListener("click", (e) => {
-    if (!e.target.closest("#convContextMenu")) closeContextMenu();
+    if (!e.target.closest("#convContextMenu") && !e.target.closest("#ctxSubmenu")) {
+      closeContextMenu();
+    }
   });
+  window.addEventListener("resize", closeContextMenu);
+  document.querySelector(".conv-sections")?.addEventListener("scroll", closeContextMenu, { passive: true });
 
-  /* --- Keyboard Shortcuts matching screenshot (Alt+Shift+P, Ctrl+Alt+A, Ctrl+K) --- */
+  /* --- Keyboard Shortcuts matching screenshot (Alt+Shift+P, Ctrl+Alt+A, Ctrl+K, Escape) --- */
   window.addEventListener("keydown", (e) => {
-    if (e.altKey && e.shiftKey && e.code === "KeyP") {
+    if (e.key === "Escape" && !convContextMenu.hidden) {
       e.preventDefault();
-      if (activeConversationId) runConvAction("pin", { id: activeConversationId });
-    } else if (e.ctrlKey && e.altKey && e.code === "KeyA") {
+      closeContextMenu();
+      return;
+    }
+    const keyLower = (e.key || "").toLowerCase();
+    const shortcutTargetId = (contextTargetConv && !convContextMenu.hidden)
+      ? contextTargetConv.id
+      : activeConversationId;
+    if (e.altKey && e.shiftKey && (e.code === "KeyP" || keyLower === "p")) {
       e.preventDefault();
-      if (activeConversationId) runConvAction("archive", { id: activeConversationId });
-    } else if (e.ctrlKey && e.code === "KeyK") {
+      if (shortcutTargetId) runConvAction("pin", { id: shortcutTargetId });
+    } else if (e.ctrlKey && e.altKey && (e.code === "KeyA" || keyLower === "a")) {
+      e.preventDefault();
+      if (shortcutTargetId) runConvAction("archive", { id: shortcutTargetId });
+    } else if (e.ctrlKey && (e.code === "KeyK" || keyLower === "k")) {
       e.preventDefault();
       railSearchWrap.hidden = !railSearchWrap.hidden;
       if (!railSearchWrap.hidden) convSearchInput.focus();
@@ -1076,8 +1427,9 @@
     if (!btn) return;
     const code = btn.closest(".code-block")?.querySelector("pre code")?.innerText || "";
     if (!code) return;
-    await navigator.clipboard.writeText(code);
-    btn.textContent = "Đã chép";
+    const ok = await copyTextToClipboard(code);
+    btn.textContent = ok ? "Đã chép" : "Lỗi chép";
+    if (!ok) showToast("Trình duyệt chặn sao chép clipboard", true);
     setTimeout(() => (btn.textContent = "Sao chép"), 1500);
   });
 

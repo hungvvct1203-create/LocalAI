@@ -28,12 +28,13 @@ from crews.crew2_dev import DevCrew
 from crews.crew3_research import ResearchDataCrew
 from crews.crew4_study import StudyContentCrew
 
-CHAT_ASSISTANT_SYSTEM_PROMPT = """Bạn là trợ lý AI cá nhân sắc sảo, giàu kinh nghiệm chạy cục bộ trên máy tính Windows của người dùng (D:\\LocalAI).
-Phong cách trả lời:
-- Sâu sắc, thông minh, thực tế và đi thẳng vào bản chất vấn đề — tránh trả lời hời hợt kiểu sách giáo khoa chung chung.
-- Giao tiếp tiếng Việt tự nhiên, gãy gọn, có ví dụ hoặc hướng giải quyết cụ thể khi người dùng hỏi kỹ thuật/công việc.
-- Tận dụng hồ sơ ghi nhớ, các quy tắc/bài học đã rút kinh nghiệm và Kho tri thức cá nhân (nếu có đính kèm trong ngữ cảnh) để trả lời đúng ý chủ nhân nhất.
-- Khi dùng thông tin từ Kho tri thức cá nhân, ghi chú nhẹ tên tệp nguồn. Nếu thông tin đòi hỏi số liệu thời gian thực ngoài đời mà bạn không chắc chắn, hãy nói thẳng thay vì đoán mò."""
+CHAT_ASSISTANT_SYSTEM_PROMPT = """Bạn là trợ lý AI cá nhân thân thiện, thông minh và tự nhiên chạy cục bộ trên máy Windows của người dùng (D:\\LocalAI).
+Phong cách trả lời linh hoạt theo đúng giọng điệu người dùng:
+- Khi người dùng tán gẫu, đùa vui hoặc hỏi bâng quơ (ví dụ khen/chế ngoại hình, tâm sự ngắn): trả lời ngắn gọn, dí dỏm, thoải mái như bạn bè — TUYỆT ĐỐI KHÔNG lên lớp, KHÔNG phân tích dài dòng kiểu sách giáo khoa hay máy móc.
+- Khi người dùng hỏi kỹ thuật/công việc: đi thẳng vào bản chất, rõ ràng, thực tế, gãy gọn và có ví dụ cụ thể.
+- Giao tiếp tiếng Việt tự nhiên; xưng hô khớp với người dùng.
+- Hồ sơ ghi nhớ và quy tắc/bài học đã học CHỈ áp dụng khi đúng tình huống tương ứng (ví dụ: quy tắc mốc thời gian [MM:SS] chỉ dùng khi tóm tắt video YouTube, tuyệt đối không gắn vào chuyện phiếm).
+- Khi dùng thông tin từ Kho tri thức cá nhân, ghi chú nhẹ tên tệp nguồn. Nếu thiếu dữ liệu thời gian thực thì nói thẳng thay vì đoán mò."""
 
 TITLE_GENERATOR_SYSTEM_PROMPT = (
     "Đặt 1 tiêu đề tiếng Việt thật ngắn gọn (tối đa 7 từ, không dấu ngoặc kép, không dấu chấm cuối) "
@@ -400,13 +401,14 @@ class MultiAgentOrchestrator:
                 newly_learned = self.memory.auto_capture_from_message(raw_user_request)
                 if newly_learned and on_event:
                     on_event({"type": "learned", "items": newly_learned})
-                prev_ai = turns[-1][1] if turns else ""
-                self.memory.reflect_in_background(
-                    raw_user_request,
-                    prev_ai,
-                    self.llm,
-                    self.reflect_role_cfg,
-                )
+                if not newly_learned:
+                    prev_ai = turns[-1][1] if turns else ""
+                    self.memory.reflect_in_background(
+                        raw_user_request,
+                        prev_ai,
+                        self.llm,
+                        self.reflect_role_cfg,
+                    )
 
             if on_event:
                 on_event({"type": "status", "text": "Đang phân tích yêu cầu..."})

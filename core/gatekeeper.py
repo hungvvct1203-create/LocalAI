@@ -120,6 +120,8 @@ class GatekeeperDecision(BaseModel):
     action_brief: str = Field(default="", description="Mô tả ngắn gọn 1 câu ý định của người dùng")
     planned_actions: list[str] = Field(default_factory=list)
     routed_by: str = Field(default="llm", description="Nguồn định tuyến: 'semantic_router' hoặc 'llm'")
+    router_score: float | None = Field(default=None, exclude=True)
+    router_margin: float | None = Field(default=None, exclude=True)
 
     @field_validator("clarifying_questions")
     @classmethod
@@ -355,13 +357,22 @@ class GatekeeperAgent:
         return False
 
     @staticmethod
-    def _decision_from_semantic_route(route_name: str, cleaned_request: str) -> GatekeeperDecision:
+    def _decision_from_semantic_route(
+        route_name: str,
+        cleaned_request: str,
+        score: float | None = None,
+        margin: float | None = None,
+    ) -> GatekeeperDecision:
+        rounded_score = round(float(score), 4) if score is not None else None
+        rounded_margin = round(float(margin), 4) if margin is not None else None
         if route_name == "chat":
             return GatekeeperDecision(
                 is_clear=True,
                 execution_mode="chat",
                 action_brief=cleaned_request[:120],
                 routed_by="semantic_router",
+                router_score=rounded_score,
+                router_margin=rounded_margin,
             )
         if route_name == "dev":
             return GatekeeperDecision(
@@ -371,6 +382,8 @@ class GatekeeperAgent:
                 direct_agent_id="dev",
                 action_brief=cleaned_request[:120],
                 routed_by="semantic_router",
+                router_score=rounded_score,
+                router_margin=rounded_margin,
             )
         crew_id = AGENT_TO_CREW.get(route_name, 3)
         return GatekeeperDecision(
@@ -380,6 +393,8 @@ class GatekeeperAgent:
             direct_agent_id=route_name,
             action_brief=cleaned_request[:120],
             routed_by="semantic_router",
+            router_score=rounded_score,
+            router_margin=rounded_margin,
         )
 
     def _apply_url_guard(self, cleaned_request: str, decision: GatekeeperDecision) -> GatekeeperDecision:
@@ -407,8 +422,13 @@ class GatekeeperAgent:
         ):
             match = self.semantic_router.classify(cleaned_request)
             if match is not None:
-                route_name, _, _ = match
-                decision = self._decision_from_semantic_route(route_name, cleaned_request)
+                route_name, best_score, margin = match
+                decision = self._decision_from_semantic_route(
+                    route_name,
+                    cleaned_request,
+                    score=best_score,
+                    margin=margin,
+                )
                 return self._apply_url_guard(cleaned_request, decision)
 
         # Tầng 2: Fallback sang LLM Gatekeeper khi độ tin cậy thấp, có URL hoặc tác vụ phức tạp/chain
@@ -423,10 +443,15 @@ class GatekeeperAgent:
             {"role": "system", "content": GATEKEEPER_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ]
+        schema = GatekeeperDecision.model_json_schema()
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            props.pop("router_score", None)
+            props.pop("router_margin", None)
         response = self.llm.chat(
             messages=messages,
             role_cfg=self.role_cfg,
-            json_schema=GatekeeperDecision.model_json_schema(),
+            json_schema=schema,
             tools=None,
         )
         raw_content = response.get("message", {}).get("content", "{}")
