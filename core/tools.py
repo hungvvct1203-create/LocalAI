@@ -17,11 +17,25 @@ from core.guardrails import PermissionGuardrails, RiskLevel
 from core.handoff import HandoffManager
 from core.rag import LocalKnowledgeRAG
 
-MAX_TOOLS_PER_AGENT = 4
+MAX_TOOLS_PER_AGENT = 6
+
+# Bí danh tương thích ngược cho các mã vai trò cũ (1A..4B) -> 4 Agent đơn tinh gọn
+LEGACY_ROLE_TOOL_ALIASES: dict[str, str] = {
+    "1A": "sysadmin",
+    "1B": "sysadmin",
+    "2A": "dev",
+    "2B": "dev",
+    "2C": "dev",
+    "3A": "research",
+    "3B": "research",
+    "3C": "research",
+    "4A": "study",
+    "4B": "study",
+}
 
 
 class ToolRegistry:
-    """Kho công cụ có kiểm duyệt Guardrails và phân bổ tối đa 3-4 tool cho mỗi vai trò (Mục 5.C)."""
+    """Kho công cụ có kiểm duyệt Guardrails và bảng phân bổ phẳng ≤ 6 tool cho 4 Agent hiện hành."""
 
     def __init__(
         self,
@@ -48,14 +62,19 @@ class ToolRegistry:
         self._handlers[name] = handler
 
     def get_tools_for_role(self, role_id: str) -> tuple[list[dict[str, Any]], dict[str, Callable[..., Any]]]:
-        role_tool_names = ROLE_TOOL_MATRIX.get(role_id, [])
+        canonical = LEGACY_ROLE_TOOL_ALIASES.get(role_id.upper(), role_id.lower())
+        role_tool_names = ROLE_TOOL_MATRIX.get(canonical, [])
         if len(role_tool_names) > MAX_TOOLS_PER_AGENT:
             raise RuntimeError(
-                f"Vi phạm thiết kế: Vai trò {role_id} có {len(role_tool_names)} tool (> {MAX_TOOLS_PER_AGENT})."
+                f"Vi phạm thiết kế: Vai trò {canonical} có {len(role_tool_names)} tool (> {MAX_TOOLS_PER_AGENT})."
             )
         schemas = [self._schemas[n] for n in role_tool_names]
         handlers = {n: self._handlers[n] for n in role_tool_names}
         return schemas, handlers
+
+    def registered_tool_names(self) -> set[str]:
+        """Trả về tập tên toàn bộ công cụ đang đăng ký cho LLM."""
+        return set(self._schemas.keys())
 
     # ------------------------------------------------------------------
     # Tool definitions (mọi thao tác đều đi qua Guardrails)
@@ -164,18 +183,6 @@ class ToolRegistry:
         )
 
         self._register(
-            name="git_auto_snapshot",
-            description="Chủ động lưu snapshot Git (git stash push -u) cho thư mục dự án trong sandbox/.",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "subdir": {"type": "string", "default": ""},
-                },
-            },
-            handler=self.tool_git_auto_snapshot,
-        )
-
-        self._register(
             name="run_sandbox_python",
             description=(
                 "Chạy script Python trong workspace/sandbox/ (Mức Xanh tự tước API key; "
@@ -189,18 +196,6 @@ class ToolRegistry:
                 "required": ["script_path"],
             },
             handler=self.tool_run_sandbox_python,
-        )
-
-        self._register(
-            name="run_sandbox_pytest",
-            description="Chạy bộ kiểm thử pytest trong workspace/sandbox/ (Mức Xanh, đã tước API key/token thật).",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "target": {"type": "string", "default": "."},
-                },
-            },
-            handler=self.tool_run_sandbox_pytest,
         )
 
         self._register(
@@ -616,10 +611,6 @@ class ToolRegistry:
                 f"STDERR:\n{r.stderr_truncated}\nLOG: {r.full_log_path}"
             )
         return "\n---\n".join(summary) if summary else "Không có lệnh nào được chạy."
-
-    def tool_git_auto_snapshot(self, subdir: str = "") -> str:
-        target = self.guardrails.assert_in_sandbox(subdir) if subdir else self.guardrails.sandbox_root
-        return self.guardrails.auto_git_snapshot(target)
 
     def tool_run_sandbox_python(self, script_path: str) -> str:
         res = self.guardrails.run_sandbox_python_script(script_path, python_executable=sys.executable)
@@ -1048,16 +1039,41 @@ class ToolRegistry:
         return ctx if ctx else f"Không tìm thấy đoạn tri thức nào đủ độ tin cậy cho truy vấn: '{query}'."
 
 
-# Phân bổ công cụ tới cấp từng vai trò (tối đa 3-4 tool/agent, Mục 5.C)
+# Ma trận công cụ phẳng cho 4 Agent đơn tinh gọn (tối đa 6 công cụ thiết yếu/Agent để giảm token prefill).
+# - Đã gỡ công cụ thừa `git_auto_snapshot` (vì `write_sandbox_file` đã tự chụp Git snapshot ở tầng code).
+# - Đã gán `convert_marp_to_slides` cho `study` (StudyAgent tuyệt đối không có quyền Terminal).
+# - `DevCrew` chạy pytest trực tiếp ở tầng Python (0ms LLM) nên không cần cấp tool `run_sandbox_pytest` cho LLM.
 ROLE_TOOL_MATRIX: dict[str, list[str]] = {
-    "1A": ["read_file", "list_dir", "sys_info_readonly", "find_windows_app"],
-    "1B": ["find_windows_app", "web_search", "run_yellow_batch"],
-    "2A": ["read_file", "list_dir", "web_search", "search_knowledge_base"],
-    "2B": ["read_file", "write_sandbox_file", "run_sandbox_python"],
-    "2C": ["read_file", "list_dir", "run_sandbox_pytest"],
-    "3A": ["web_search", "convert_doc_to_md", "read_file", "write_sandbox_file"],
-    "3B": ["read_file", "list_dir", "run_sandbox_python", "search_knowledge_base"],
-    "3C": ["read_file", "write_sandbox_file", "write_handoff_brief", "search_knowledge_base"],
-    "4A": ["read_file", "list_dir", "web_search", "convert_doc_to_md"],
-    "4B": ["write_sandbox_file", "build_slides_from_json", "search_knowledge_base"],
+    "sysadmin": [
+        "read_file",
+        "list_dir",
+        "sys_info_readonly",
+        "find_windows_app",
+        "web_search",
+        "run_yellow_batch",
+    ],
+    "dev": [
+        "read_file",
+        "list_dir",
+        "write_sandbox_file",
+        "run_sandbox_python",
+        "web_search",
+        "search_knowledge_base",
+    ],
+    "research": [
+        "web_search",
+        "convert_doc_to_md",
+        "read_file",
+        "write_sandbox_file",
+        "run_sandbox_python",
+        "write_handoff_brief",
+    ],
+    "study": [
+        "read_file",
+        "convert_doc_to_md",
+        "write_sandbox_file",
+        "build_slides_from_json",
+        "convert_marp_to_slides",
+        "search_knowledge_base",
+    ],
 }

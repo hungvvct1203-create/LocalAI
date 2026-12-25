@@ -26,7 +26,6 @@ class DevAgent(RoleAgent):
             system_prompt=DEV_PROMPT,
             llm_client=llm,
             tool_registry=tools,
-            tool_role_ids=("2A", "2B"),
         )
 
 

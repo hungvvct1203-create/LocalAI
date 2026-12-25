@@ -49,7 +49,6 @@ class SysAdminAgent(RoleAgent):
             system_prompt=SYSADMIN_PROMPT,
             llm_client=llm,
             tool_registry=tools,
-            tool_role_ids=("1A", "1B"),
         )
 
 

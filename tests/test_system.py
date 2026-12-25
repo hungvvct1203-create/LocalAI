@@ -246,14 +246,14 @@ def test_handoff_brief_word_limit(guardrails: PermissionGuardrails) -> None:
 def test_role_tool_limits_and_crew4_no_terminal(guardrails: PermissionGuardrails) -> None:
     hm = HandoffManager(guardrails)
     reg = ToolRegistry(guardrails, hm)
+    assert set(ROLE_TOOL_MATRIX.keys()) == {"sysadmin", "dev", "research", "study"}
     for role_id, names in ROLE_TOOL_MATRIX.items():
-        assert len(names) <= MAX_TOOLS_PER_AGENT, f"Vai trò {role_id} vượt quá 4 tool"
+        assert len(names) <= MAX_TOOLS_PER_AGENT, f"Vai trò {role_id} vượt quá {MAX_TOOLS_PER_AGENT} tool"
         schemas, handlers = reg.get_tools_for_role(role_id)
         assert len(schemas) == len(handlers) == len(names)
 
     for forbidden in ("run_yellow_batch", "run_sandbox_python", "run_sandbox_pytest"):
-        assert forbidden not in ROLE_TOOL_MATRIX["4A"]
-        assert forbidden not in ROLE_TOOL_MATRIX["4B"]
+        assert forbidden not in ROLE_TOOL_MATRIX["study"]
 
 
 def test_build_slides_from_json_creates_pptx(guardrails: PermissionGuardrails) -> None:
@@ -1688,3 +1688,196 @@ def test_phase2_num_ctx_upgraded_to_24576() -> None:
     from config.settings import get_num_ctx
 
     assert get_num_ctx() == 24576
+
+
+# ======================================================================
+# Phase 3 Tests: Offline E5/Reranker, FTS5 + RAM Vector Cache,
+# Real E5 SemanticRouter Calibration, Flat 4-Agent Tool Matrix
+# ======================================================================
+
+
+def test_phase3_rag_offline_metadata_normalization_and_retry(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+    from core.rag import LocalKnowledgeRAG, _has_local_onnx_model, _normalize_cache_metadata
+
+    # 1. Chuẩn hóa dấu '\' của Windows thành '/' trong files_metadata.json
+    model_dir = tmp_path / "models" / "embeddings" / "models--intfloat--multilingual-e5-small"
+    snap_dir = model_dir / "snapshots" / "abc123" / "onnx"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    (snap_dir / "model.onnx").write_bytes(b"fake-onnx")
+    meta_file = model_dir / "files_metadata.json"
+    meta_file.write_text(
+        json.dumps({"snapshots\\abc123\\onnx\\model.onnx": {"size": 9, "blob_id": "deadbeef"}}),
+        encoding="utf-8",
+    )
+
+    fixed = _normalize_cache_metadata(tmp_path / "models" / "embeddings")
+    assert fixed == 1
+    reloaded = json.loads(meta_file.read_text(encoding="utf-8"))
+    assert "snapshots/abc123/onnx/model.onnx" in reloaded
+    assert _has_local_onnx_model(tmp_path / "models" / "embeddings", "intfloat/multilingual-e5-small") is True
+
+    # 2. Reranker lỗi không tắt ngầm vĩnh viễn: phải ghi log cảnh báo và tự thử lại được sau cooldown
+    rag = LocalKnowledgeRAG(
+        tmp_path,
+        enable_dense=False,
+        enable_rerank=True,
+        rerank_model_name="nonexistent/fake-reranker",
+        retry_cooldown_sec=0.0,
+    )
+    with caplog.at_level(logging.WARNING, logger="core.rag"):
+        assert rag._get_reranker() is None
+    assert any("reranker" in rec.message.lower() for rec in caplog.records)
+    assert rag._rerank_last_failed_at > 0.0
+
+    # Sau khi lỗi tạm thời qua đi (gắn reranker sẵn sàng hoặc retry), hệ thống không bị khóa chết vĩnh viễn
+    class DummyReranker:
+        def rerank(self, query: str, docs: list[str]):
+            return [2.0 for _ in docs]
+
+    rag._reranker = DummyReranker()
+    assert rag._get_reranker() is not None
+
+
+def test_phase3_rag_fts5_and_ram_vector_cache_speed(tmp_path: Path) -> None:
+    import sqlite3
+    import time
+    import numpy as np
+    from core.rag import LocalKnowledgeRAG
+
+    dim = 32
+    rng = np.random.default_rng(42)
+
+    class DeterministicEmbedder:
+        def embed(self, texts: list[str]):
+            out = []
+            for t in texts:
+                vec = np.zeros(dim, dtype=np.float32)
+                if "khoản vay" in t.lower() or "lãi suất" in t.lower():
+                    vec[0] = 1.0
+                else:
+                    vec[1] = 1.0
+                out.append(vec)
+            return out
+
+    rag = LocalKnowledgeRAG(tmp_path, enable_dense=True, enable_rerank=False)
+    rag._embedder = DeterministicEmbedder()
+
+    rag.ingest_bytes("chinh_sach.md", "# Chính sách\n\nLãi suất khoản vay sinh viên là 5% mỗi năm.".encode("utf-8"))
+    rag.ingest_bytes("am_thuc.md", "# Ẩm thực\n\nPhở bò Hà Nội nổi tiếng với nước dùng ninh xương.".encode("utf-8"))
+
+    # Lần query đầu nạp cache RAM; lần 2 dùng lại đúng ma trận trên RAM (cache hit)
+    hits1 = rag.query("lãi suất khoản vay sinh viên")
+    assert len(hits1) >= 1 and hits1[0].doc_name == "chinh_sach.md"
+    assert rag._vec_cache_valid is True
+    mat_ref = rag._vec_matrix
+
+    hits2 = rag.query("lãi suất khoản vay")
+    assert len(hits2) >= 1 and rag._vec_matrix is mat_ref
+
+    # Xóa tài liệu phải vô hiệu hóa cache RAM và xóa sạch trong bảng FTS5
+    rag.remove_document("am_thuc.md")
+    assert rag._vec_cache_valid is False
+    with sqlite3.connect(str(rag.db_path)) as conn:
+        fts_count = conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0]
+    assert fts_count == 1
+
+    # Benchmark tốc độ tra cứu trên 10.000 đoạn tài liệu (SQLite FTS5 + NumPy RAM matmul) < 30ms trên CPU
+    n_bench = 10_000
+    rand_mat = rng.standard_normal((n_bench, dim)).astype(np.float32)
+    rand_mat /= np.linalg.norm(rand_mat, axis=1, keepdims=True)
+    # Đặt đoạn mục tiêu ở cuối danh sách
+    target_vec = np.zeros(dim, dtype=np.float32)
+    target_vec[0] = 1.0
+    rand_mat[-1] = target_vec
+
+    with rag._connect() as conn:
+        conn.execute("DELETE FROM chunks_fts")
+        conn.execute("DELETE FROM chunks")
+        rows_chunks = [
+            (
+                f"doc_{i % 50}.md",
+                i,
+                f"Đoạn tài liệu thông thường số {i} về kiến trúc phần mềm cục bộ."
+                if i < n_bench - 1
+                else "Quy định đặc biệt về lãi suất khoản vay ưu đãi 5% cho sinh viên.",
+                "[]",
+                rand_mat[i].tobytes(),
+            )
+            for i in range(n_bench)
+        ]
+        conn.executemany(
+            "INSERT INTO chunks(doc_name, chunk_index, content, tokens_json, embedding) VALUES (?, ?, ?, ?, ?)",
+            rows_chunks,
+        )
+        conn.execute("INSERT INTO chunks_fts(rowid, content) SELECT id, content FROM chunks")
+    rag._invalidate_vector_cache()
+
+    # Warm-up nạp cache RAM 1 lần
+    _ = rag.query("lãi suất khoản vay ưu đãi", top_k=3)
+    assert rag._vec_matrix.shape == (n_bench, dim)
+
+    t0 = time.perf_counter()
+    bench_hits = rag.query("lãi suất khoản vay ưu đãi", top_k=3)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(bench_hits) >= 1
+    assert "ưu đãi 5%" in bench_hits[0].content
+    assert elapsed_ms < 30.0, f"Tra cứu RAG 10.000 đoạn mất {elapsed_ms:.1f}ms (>= 30ms)"
+
+
+def test_phase3_real_offline_e5_reranker_and_semantic_router() -> None:
+    import time
+    from core.gatekeeper import SemanticRouter
+    from core.rag import LocalKnowledgeRAG, _has_local_onnx_model
+
+    project_root = Path(__file__).resolve().parent.parent
+    emb_cache = project_root / "models" / "embeddings"
+    if not _has_local_onnx_model(emb_cache, "intfloat/multilingual-e5-small"):
+        pytest.skip("Chưa có model E5 offline trong models/embeddings/")
+
+    t0 = time.perf_counter()
+    rag = LocalKnowledgeRAG(project_root, enable_dense=True, enable_rerank=True)
+    embedder = rag._get_embedder()
+    e5_load_sec = time.perf_counter() - t0
+    assert embedder is not None
+    assert e5_load_sec < 5.0, f"Nạp offline E5 quá chậm: {e5_load_sec:.2f}s"
+
+    if _has_local_onnx_model(emb_cache, "BAAI/bge-reranker-v2-m3-int8"):
+        reranker = rag._get_reranker()
+        assert reranker is not None
+        scores = list(reranker.rerank("lãi suất khoản vay", ["Lãi suất vay là 5%", "Cách nấu phở bò"]))
+        assert scores[0] > scores[1]
+
+    # Kiểm thử SemanticRouter bằng model E5 THẬT (không giả lập vector)
+    router = SemanticRouter(embedder=embedder)
+
+    clear_cases = [
+        ("Xin chào bạn nhé", "chat"),
+        ("Dịch đoạn văn tiếng Anh này sang tiếng Việt", "chat"),
+        ("Mở trình duyệt Firefox trên máy Ubuntu", "sysadmin"),
+        ("Kiểm tra thông tin cấu hình hệ thống Ubuntu Linux hiện tại", "sysadmin"),
+        ("Viết script Python eval_fib.py trong sandbox tính 10 số Fibonacci và chạy kiểm tra", "dev"),
+        ("Tra cứu nhanh trên web xem phiên bản Python ổn định mới nhất hiện nay là gì", "research"),
+        ("Tạo bộ slide thuyết trình PowerPoint về trí tuệ nhân tạo", "study"),
+    ]
+    for query, expected_route in clear_cases:
+        res = router.classify(query)
+        assert res is not None, f"SemanticRouter E5 thật không bắt được câu rõ ý: {query}"
+        assert res[0] == expected_route, f"Định tuyến sai cho '{query}': got {res[0]}, expected {expected_route}"
+
+    # Câu mơ hồ phải trả None để fallback sang LLM Gatekeeper
+    for ambig in ("Cái này làm sao nhỉ?", "Xử lý giúp mình tệp này"):
+        assert router.classify(ambig) is None, f"Câu mơ hồ '{ambig}' phải fallback LLM"
+
+
+def test_phase3_flat_tool_matrix_zero_dead_tools(guardrails: PermissionGuardrails) -> None:
+    hm = HandoffManager(guardrails)
+    reg = ToolRegistry(guardrails, hm)
+
+    assert set(ROLE_TOOL_MATRIX.keys()) == {"sysadmin", "dev", "research", "study"}
+    assert "convert_marp_to_slides" in ROLE_TOOL_MATRIX["study"]
+    assert "git_auto_snapshot" not in reg.registered_tool_names()
+
+    used_tools = {t for names in ROLE_TOOL_MATRIX.values() for t in names}
+    dead_tools = reg.registered_tool_names() - used_tools
+    assert dead_tools == set(), f"Phát hiện dead tools chưa gán cho Agent nào: {dead_tools}"

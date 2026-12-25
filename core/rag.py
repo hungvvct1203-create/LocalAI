@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
@@ -28,7 +31,10 @@ RERANK_MODEL_NAME = "BAAI/bge-reranker-v2-m3-int8"
 # Tham số chunking theo cấu trúc tài liệu (~250-300 từ/chunk).
 CHUNK_TARGET_WORDS = 280
 CHUNK_OVERLAP_WORDS = 45
-CHUNK_SCHEMA_VERSION = "v2-structure"
+CHUNK_SCHEMA_VERSION = "v3-fts5"
+
+# Thời gian chờ thử lại khi nạp model ONNX thất bại (thay vì tắt vĩnh viễn).
+MODEL_RETRY_COOLDOWN_SEC = 30.0
 
 # Ngưỡng lọc nhiễu mặc định.
 DEFAULT_MIN_RRF_SCORE = 0.015
@@ -297,6 +303,66 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
+def _normalize_cache_metadata(cache_dir: Path) -> int:
+    """Chuẩn hóa dấu '\\' của Windows thành '/' trong các tệp files_metadata.json để fastembed chạy 100% offline trên Linux."""
+    fixed_count = 0
+    if not cache_dir.exists():
+        return 0
+    for meta_path in cache_dir.glob("*/files_metadata.json"):
+        try:
+            raw = meta_path.read_text(encoding="utf-8")
+            if "\\" not in raw:
+                continue
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                continue
+            changed = False
+            normalized: dict[str, Any] = {}
+            for k, v in data.items():
+                new_k = k.replace("\\", "/") if isinstance(k, str) else k
+                if new_k != k:
+                    changed = True
+                normalized[new_k] = v
+            if changed:
+                meta_path.write_text(json.dumps(normalized, ensure_ascii=False), encoding="utf-8")
+                fixed_count += 1
+        except Exception as exc:
+            logger.warning("Không thể chuẩn hóa metadata cache %s: %s", meta_path, exc)
+    return fixed_count
+
+
+def _has_local_onnx_model(cache_dir: Path, model_name: str) -> bool:
+    """Kiểm tra đã có tệp ONNX của model trên ổ cứng cục bộ hay chưa."""
+    if not cache_dir.exists():
+        return False
+    hf_dir = cache_dir / f"models--{model_name.replace('/', '--')}"
+    snapshots_dir = hf_dir / "snapshots"
+    if snapshots_dir.exists() and any(snapshots_dir.rglob("*.onnx")):
+        return True
+    # Dự phòng trường hợp thư mục model được giải nén trực tiếp theo tên rút gọn
+    short_name = model_name.split("/")[-1].lower()
+    for sub in cache_dir.iterdir():
+        if sub.is_dir() and short_name in sub.name.lower():
+            if any(sub.rglob("*.onnx")):
+                return True
+    return False
+
+
+def _build_fts5_query(tokens: list[str], max_terms: int = 24) -> str:
+    """Tạo chuỗi truy vấn FTS5 an toàn (OR các từ khóa đã trích xuất)."""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for tok in tokens:
+        clean = tok.replace('"', "").strip()
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        terms.append(f'"{clean}"')
+        if len(terms) >= max_terms:
+            break
+    return " OR ".join(terms)
+
+
 def _register_custom_embed_model(model_name: str) -> None:
     """Đăng ký intfloat/multilingual-e5-small vào fastembed nếu chưa có trong danh sách mặc định."""
     if model_name != "intfloat/multilingual-e5-small":
@@ -323,11 +389,12 @@ def _register_custom_embed_model(model_name: str) -> None:
 
 
 class LocalKnowledgeRAG:
-    """Kho tri thức dài hạn (Local Hybrid RAG v2) chạy 100% trên CPU/ONNX + BM25 (0 MB GPU VRAM).
+    """Kho tri thức dài hạn (Local Hybrid RAG v3) chạy 100% trên CPU/ONNX + SQLite FTS5 (0 MB GPU VRAM).
 
-    - Model nhúng mặc định: `intfloat/multilingual-e5-small` (512 tokens, có tiền tố `query: ` / `passage: `).
+    - Model nhúng mặc định: `intfloat/multilingual-e5-small` (512 tokens, offline `local_files_only=True`).
     - Chunking theo cấu trúc tài liệu (Markdown heading, bảng biểu, hàm/class code) ~250-300 từ + header nguồn.
-    - Hybrid Retrieval: BM25 + Dense Vector (RRF) -> lọc ngưỡng chặt + Reranker nhẹ (`BAAI/bge-reranker-v2-m3-int8`).
+    - Hybrid Retrieval tốc độ cao: SQLite FTS5 (BM25 tầng C) + Ma trận NumPy float32 trên RAM (`matrix @ query_vec`)
+      -> RRF + Reranker CPU offline (`BAAI/bge-reranker-v2-m3-int8`).
     - Tự động phát hiện thay đổi model embedding / schema chunking để rebuild `.rag_index.sqlite` sạch sẽ.
     """
 
@@ -338,6 +405,7 @@ class LocalKnowledgeRAG:
         enable_rerank: bool | None = None,
         embed_model_name: str = EMBED_MODEL_NAME,
         rerank_model_name: str = RERANK_MODEL_NAME,
+        retry_cooldown_sec: float = MODEL_RETRY_COOLDOWN_SEC,
     ) -> None:
         self.project_root = project_root.resolve()
         self.knowledge_dir = (self.project_root / "workspace" / "knowledge").resolve()
@@ -350,12 +418,17 @@ class LocalKnowledgeRAG:
         self.rerank_model_name = rerank_model_name
         self.enable_dense = enable_dense
         self.enable_rerank = enable_dense if enable_rerank is None else enable_rerank
+        self._retry_cooldown_sec = max(0.0, float(retry_cooldown_sec))
 
         self._embedder: Any = None
-        self._embed_failed = False
+        self._embed_last_failed_at: float = 0.0
         self._reranker: Any = None
-        self._rerank_failed = False
+        self._rerank_last_failed_at: float = 0.0
         self._lock = threading.Lock()
+        self._vec_lock = threading.Lock()
+        self._vec_cache_valid = False
+        self._vec_ids: np.ndarray = np.empty(0, dtype=np.int64)
+        self._vec_matrix: np.ndarray = np.empty((0, 0), dtype=np.float32)
         self.rebuilt_on_init = False
         self._init_db()
 
@@ -363,6 +436,53 @@ class LocalKnowledgeRAG:
         conn = sqlite3.connect(str(self.db_path), timeout=15)
         conn.row_factory = sqlite3.Row
         return conn
+
+    def _invalidate_vector_cache(self) -> None:
+        with self._vec_lock:
+            self._vec_cache_valid = False
+            self._vec_ids = np.empty(0, dtype=np.int64)
+            self._vec_matrix = np.empty((0, 0), dtype=np.float32)
+
+    def _ensure_vector_cache(self) -> tuple[np.ndarray, np.ndarray]:
+        """Nạp và giữ ma trận NumPy float32 đã chuẩn hóa của các vector trong RAM (chỉ nạp lại khi dữ liệu thay đổi)."""
+        with self._vec_lock:
+            if self._vec_cache_valid:
+                return self._vec_ids, self._vec_matrix
+
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL ORDER BY id"
+                ).fetchall()
+
+            ids_list: list[int] = []
+            vecs_list: list[np.ndarray] = []
+            expected_dim: int | None = None
+            for r in rows:
+                blob = r["embedding"]
+                if not blob:
+                    continue
+                arr = np.frombuffer(blob, dtype=np.float32)
+                if arr.size == 0:
+                    continue
+                if expected_dim is None:
+                    expected_dim = arr.size
+                elif arr.size != expected_dim:
+                    continue
+                norm = float(np.linalg.norm(arr))
+                if norm > 1e-12 and abs(norm - 1.0) > 1e-3:
+                    arr = arr / norm
+                ids_list.append(int(r["id"]))
+                vecs_list.append(arr)
+
+            if vecs_list:
+                self._vec_ids = np.asarray(ids_list, dtype=np.int64)
+                self._vec_matrix = np.vstack(vecs_list).astype(np.float32, copy=False)
+            else:
+                self._vec_ids = np.empty(0, dtype=np.int64)
+                self._vec_matrix = np.empty((0, 0), dtype=np.float32)
+
+            self._vec_cache_valid = True
+            return self._vec_ids, self._vec_matrix
 
     def _init_db(self) -> None:
         need_rebuild = False
@@ -390,6 +510,10 @@ class LocalKnowledgeRAG:
                     FOREIGN KEY(doc_name) REFERENCES documents(doc_name) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_name);
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                    content,
+                    tokenize='unicode61'
+                );
                 """
             )
             meta = {
@@ -406,6 +530,7 @@ class LocalKnowledgeRAG:
                 or (stored_model is None and doc_count > 0)
             ):
                 need_rebuild = True
+                conn.execute("DELETE FROM chunks_fts")
                 conn.execute("DELETE FROM chunks")
                 conn.execute("DELETE FROM documents")
 
@@ -419,6 +544,7 @@ class LocalKnowledgeRAG:
             )
 
         if need_rebuild:
+            self._invalidate_vector_cache()
             self.rebuilt_on_init = True
             self.sync_folder()
 
@@ -432,6 +558,7 @@ class LocalKnowledgeRAG:
     def rebuild_index(self) -> list[dict[str, Any]]:
         """Xóa sạch chỉ mục cũ và lập chỉ mục lại toàn bộ tài liệu trong workspace/knowledge/."""
         with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM chunks_fts")
             conn.execute("DELETE FROM chunks")
             conn.execute("DELETE FROM documents")
             conn.execute(
@@ -442,43 +569,110 @@ class LocalKnowledgeRAG:
                 "INSERT OR REPLACE INTO index_meta(key, value) VALUES (?, ?)",
                 ("chunk_version", CHUNK_SCHEMA_VERSION),
             )
+        self._invalidate_vector_cache()
         return self.sync_folder()
 
     def _get_embedder(self) -> Any:
-        if not self.enable_dense or self._embed_failed:
+        if not self.enable_dense:
             return None
         if self._embedder is not None:
             return self._embedder
+        if (
+            self._embed_last_failed_at > 0.0
+            and (time.monotonic() - self._embed_last_failed_at) < self._retry_cooldown_sec
+        ):
+            return None
         try:
             from fastembed import TextEmbedding  # type: ignore
 
+            _normalize_cache_metadata(self.embed_cache_dir)
             _register_custom_embed_model(self.embed_model_name)
+            has_local = _has_local_onnx_model(self.embed_cache_dir, self.embed_model_name)
+
+            if has_local:
+                try:
+                    self._embedder = TextEmbedding(
+                        model_name=self.embed_model_name,
+                        cache_dir=str(self.embed_cache_dir),
+                        providers=["CPUExecutionProvider"],
+                        local_files_only=True,
+                    )
+                    self._embed_last_failed_at = 0.0
+                    return self._embedder
+                except Exception as local_exc:
+                    logger.warning(
+                        "Nạp offline model embedding %s thất bại (%s), đang tự fallback tải mạng...",
+                        self.embed_model_name,
+                        local_exc,
+                    )
+
             self._embedder = TextEmbedding(
                 model_name=self.embed_model_name,
                 cache_dir=str(self.embed_cache_dir),
                 providers=["CPUExecutionProvider"],
+                local_files_only=False,
             )
+            self._embed_last_failed_at = 0.0
             return self._embedder
-        except Exception:
-            self._embed_failed = True
+        except Exception as exc:
+            self._embed_last_failed_at = time.monotonic()
+            logger.warning(
+                "Không thể nạp model embedding %s (sẽ tự thử lại sau %.0fs): %s",
+                self.embed_model_name,
+                self._retry_cooldown_sec,
+                exc,
+            )
             return None
 
     def _get_reranker(self) -> Any:
-        if not self.enable_rerank or self._rerank_failed:
+        if not self.enable_rerank:
             return None
         if self._reranker is not None:
             return self._reranker
+        if (
+            self._rerank_last_failed_at > 0.0
+            and (time.monotonic() - self._rerank_last_failed_at) < self._retry_cooldown_sec
+        ):
+            return None
         try:
             from fastembed.rerank.cross_encoder import TextCrossEncoder  # type: ignore
+
+            _normalize_cache_metadata(self.embed_cache_dir)
+            has_local = _has_local_onnx_model(self.embed_cache_dir, self.rerank_model_name)
+
+            if has_local:
+                try:
+                    self._reranker = TextCrossEncoder(
+                        model_name=self.rerank_model_name,
+                        cache_dir=str(self.embed_cache_dir),
+                        providers=["CPUExecutionProvider"],
+                        local_files_only=True,
+                    )
+                    self._rerank_last_failed_at = 0.0
+                    return self._reranker
+                except Exception as local_exc:
+                    logger.warning(
+                        "Nạp offline model reranker %s thất bại (%s), đang tự fallback tải mạng...",
+                        self.rerank_model_name,
+                        local_exc,
+                    )
 
             self._reranker = TextCrossEncoder(
                 model_name=self.rerank_model_name,
                 cache_dir=str(self.embed_cache_dir),
                 providers=["CPUExecutionProvider"],
+                local_files_only=False,
             )
+            self._rerank_last_failed_at = 0.0
             return self._reranker
-        except Exception:
-            self._rerank_failed = True
+        except Exception as exc:
+            self._rerank_last_failed_at = time.monotonic()
+            logger.warning(
+                "Không thể nạp model reranker %s (sẽ tự thử lại sau %.0fs): %s",
+                self.rerank_model_name,
+                self._retry_cooldown_sec,
+                exc,
+            )
             return None
 
     def _prepare_texts_for_embed(self, texts: list[str], is_query: bool) -> list[str]:
@@ -630,6 +824,10 @@ class LocalKnowledgeRAG:
             embeddings = self._encode_texts(chunks, is_query=False) if chunks else []
 
             with self._connect() as conn:
+                conn.execute(
+                    "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_name = ?)",
+                    (doc_name,),
+                )
                 conn.execute("DELETE FROM chunks WHERE doc_name = ?", (doc_name,))
                 conn.execute("DELETE FROM documents WHERE doc_name = ?", (doc_name,))
                 conn.execute(
@@ -639,10 +837,15 @@ class LocalKnowledgeRAG:
                 for idx, ch_text in enumerate(chunks):
                     toks = _tokenize_vi(ch_text)
                     emb_blob = embeddings[idx] if idx < len(embeddings) else None
-                    conn.execute(
+                    cur = conn.execute(
                         "INSERT INTO chunks(doc_name, chunk_index, content, tokens_json, embedding) VALUES (?, ?, ?, ?, ?)",
                         (doc_name, idx + 1, ch_text, json.dumps(toks, ensure_ascii=False), emb_blob),
                     )
+                    conn.execute(
+                        "INSERT INTO chunks_fts(rowid, content) VALUES (?, ?)",
+                        (cur.lastrowid, ch_text),
+                    )
+            self._invalidate_vector_cache()
 
         return {
             "doc_name": doc_name,
@@ -660,12 +863,20 @@ class LocalKnowledgeRAG:
             for p in self.knowledge_dir.iterdir()
             if p.is_file() and not p.name.startswith(".")
         }
+        removed_any = False
         with self._connect() as conn:
             db_docs = {row["doc_name"] for row in conn.execute("SELECT doc_name FROM documents").fetchall()}
             removed = db_docs - set(disk_files.keys())
             for r_name in removed:
+                conn.execute(
+                    "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_name = ?)",
+                    (r_name,),
+                )
                 conn.execute("DELETE FROM chunks WHERE doc_name = ?", (r_name,))
                 conn.execute("DELETE FROM documents WHERE doc_name = ?", (r_name,))
+                removed_any = True
+        if removed_any:
+            self._invalidate_vector_cache()
 
         for f_path in disk_files.values():
             try:
@@ -680,8 +891,13 @@ class LocalKnowledgeRAG:
         if target.is_relative_to(self.knowledge_dir) and target.exists():
             target.unlink()
         with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_name = ?)",
+                (clean,),
+            )
             conn.execute("DELETE FROM chunks WHERE doc_name = ?", (clean,))
             conn.execute("DELETE FROM documents WHERE doc_name = ?", (clean,))
+        self._invalidate_vector_cache()
         return self.list_documents()
 
     def list_documents(self) -> list[dict[str, Any]]:
@@ -708,87 +924,102 @@ class LocalKnowledgeRAG:
         min_dense_score: float = DEFAULT_MIN_DENSE_SCORE,
         min_rerank_prob: float = DEFAULT_MIN_RERANK_PROB,
     ) -> list[KnowledgeHit]:
-        """Truy xuất Hybrid (BM25 + Dense E5 Vector RRF) + lọc ngưỡng chặt + Reranker CPU."""
+        """Truy xuất Hybrid v3: SQLite FTS5 (BM25 tầng C) + Ma trận Vector trên RAM (`matrix @ q_vec`) + Reranker CPU."""
         q_clean = query_text.strip()
         if not q_clean:
             return []
 
+        candidate_k = max(top_k * 3, 10) if self.enable_rerank else top_k
+        pool_k = max(candidate_k * 3, 40)
+
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, doc_name, chunk_index, content, tokens_json, embedding FROM chunks"
-            ).fetchall()
-        if not rows:
-            return []
+            n_docs = int(conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
+            if n_docs == 0:
+                return []
 
-        q_tokens = _tokenize_vi(q_clean)
-        n_docs = len(rows)
+            # 1. Truy xuất BM25 tầng C qua SQLite FTS5
+            bm25_ranked_ids: list[int] = []
+            q_tokens = _tokenize_vi(q_clean)
+            fts_query = _build_fts5_query(q_tokens)
+            if fts_query:
+                try:
+                    fts_rows = conn.execute(
+                        "SELECT rowid AS chunk_id, bm25(chunks_fts) AS raw_bm25 "
+                        "FROM chunks_fts WHERE chunks_fts MATCH ? "
+                        "ORDER BY raw_bm25 LIMIT ?",
+                        (fts_query, pool_k),
+                    ).fetchall()
+                    for r in fts_rows:
+                        cid = int(r["chunk_id"])
+                        pos_score = -float(r["raw_bm25"])
+                        # Khi kho chỉ có 1-2 chunk, SQLite FTS5 kẹp IDF xuống ~1e-6;
+                        # vẫn giữ các đoạn đã khớp MATCH nếu đạt ngưỡng BM25 hoặc kho rất nhỏ.
+                        if pos_score >= min_bm25_score or (n_docs <= 2 and pos_score > 0.0):
+                            bm25_ranked_ids.append(cid)
+                except sqlite3.OperationalError as exc:
+                    logger.warning("Truy vấn FTS5 lỗi (%s), bỏ qua nhánh BM25.", exc)
 
-        # 1. Tính điểm BM25
-        doc_tokens: list[list[str]] = [json.loads(r["tokens_json"]) for r in rows]
-        avg_dl = sum(len(t) for t in doc_tokens) / max(1, n_docs)
-        df: dict[str, int] = {}
-        for q_tok in set(q_tokens):
-            df[q_tok] = sum(1 for toks in doc_tokens if q_tok in toks)
-
-        bm25_scores = np.zeros(n_docs, dtype=np.float32)
-        k1, b = 1.5, 0.75
-        for i, toks in enumerate(doc_tokens):
-            if not toks:
-                continue
-            dl = len(toks)
-            score = 0.0
-            for q_tok in q_tokens:
-                tf = toks.count(q_tok)
-                if tf == 0:
-                    continue
-                n_q = df.get(q_tok, 0)
-                idf = math.log(1.0 + (n_docs - n_q + 0.5) / (n_q + 0.5))
-                denom = tf + k1 * (1.0 - b + b * (dl / max(1.0, avg_dl)))
-                score += idf * ((tf * (k1 + 1.0)) / denom)
-            bm25_scores[i] = score
-
-        # 2. Tính điểm Cosine Vector đa ngôn ngữ (với tiền tố "query: " cho E5)
-        dense_scores = np.zeros(n_docs, dtype=np.float32)
-        has_any_emb = any(r["embedding"] is not None for r in rows)
-        if has_any_emb:
+        # 2. Truy xuất Dense Vector bằng nhân ma trận 1 phát trên RAM (matrix @ query_vec)
+        dense_ranked_ids: list[int] = []
+        vec_ids, vec_matrix = self._ensure_vector_cache()
+        if vec_matrix.shape[0] > 0:
             q_emb_list = self._encode_texts([q_clean], is_query=True)
             if q_emb_list and q_emb_list[0] is not None:
                 q_vec = np.frombuffer(q_emb_list[0], dtype=np.float32)
-                for i, r in enumerate(rows):
-                    blob = r["embedding"]
-                    if blob:
-                        c_vec = np.frombuffer(blob, dtype=np.float32)
-                        if c_vec.shape == q_vec.shape:
-                            dense_scores[i] = float(np.dot(q_vec, c_vec))
+                if q_vec.shape[0] == vec_matrix.shape[1]:
+                    dense_scores = vec_matrix @ q_vec
+                    if dense_scores.size > 0 and float(np.max(dense_scores)) >= min_dense_score:
+                        valid_mask = dense_scores >= min_dense_score
+                        valid_indices = np.flatnonzero(valid_mask)
+                        if valid_indices.size > 0:
+                            valid_scores = dense_scores[valid_indices]
+                            if valid_indices.size > pool_k:
+                                part = np.argpartition(-valid_scores, pool_k - 1)[:pool_k]
+                                top_local = part[np.argsort(-valid_scores[part])]
+                            else:
+                                top_local = np.argsort(-valid_scores)
+                            dense_ranked_ids = [int(vec_ids[valid_indices[i]]) for i in top_local]
 
-        # 3. Kết hợp Reciprocal Rank Fusion (RRF) + lọc ngưỡng BM25/Dense chặt để bỏ nhiễu
-        rrf_scores = np.zeros(n_docs, dtype=np.float32)
-        if float(np.max(bm25_scores)) >= min_bm25_score:
-            bm25_order = np.argsort(-bm25_scores)
-            for rank, idx in enumerate(bm25_order, start=1):
-                if bm25_scores[idx] >= min_bm25_score:
-                    rrf_scores[idx] += 1.0 / (40 + rank)
+        # 3. Kết hợp Reciprocal Rank Fusion (RRF) trên tập ứng viên gọn
+        rrf_scores: dict[int, float] = {}
+        for rank, cid in enumerate(bm25_ranked_ids, start=1):
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (40 + rank))
+        for rank, cid in enumerate(dense_ranked_ids, start=1):
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.15 / (40 + rank))
 
-        if float(np.max(dense_scores)) >= min_dense_score:
-            dense_order = np.argsort(-dense_scores)
-            for rank, idx in enumerate(dense_order, start=1):
-                if dense_scores[idx] >= min_dense_score:
-                    rrf_scores[idx] += 1.15 / (40 + rank)
+        if not rrf_scores:
+            return []
 
-        candidate_k = max(top_k * 3, 10) if self.enable_rerank else top_k
-        best_indices = np.argsort(-rrf_scores)[:candidate_k]
+        ranked_cids = sorted(
+            ((cid, sc) for cid, sc in rrf_scores.items() if sc >= min_score),
+            key=lambda item: item[1],
+            reverse=True,
+        )[:candidate_k]
+
+        if not ranked_cids:
+            return []
+
+        # Chỉ đọc nội dung của đúng top candidate_k đoạn từ SQLite
+        placeholders = ",".join("?" for _ in ranked_cids)
+        target_ids = [cid for cid, _ in ranked_cids]
+        with self._connect() as conn:
+            chunk_rows = conn.execute(
+                f"SELECT id, doc_name, chunk_index, content FROM chunks WHERE id IN ({placeholders})",
+                target_ids,
+            ).fetchall()
+        row_map = {int(r["id"]): r for r in chunk_rows}
+
         candidates: list[KnowledgeHit] = []
-        for idx in best_indices:
-            sc = float(rrf_scores[idx])
-            if sc < min_score:
+        for cid, sc in ranked_cids:
+            r = row_map.get(cid)
+            if r is None:
                 continue
-            r = rows[int(idx)]
             candidates.append(
                 KnowledgeHit(
                     doc_name=r["doc_name"],
                     chunk_index=int(r["chunk_index"]),
                     content=r["content"],
-                    score=round(sc, 4),
+                    score=round(float(sc), 4),
                 )
             )
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import datetime
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from config.settings import RoleInferenceConfig, get_role_config, with_thinking_override
 from core.llm_client import EventCallback, OllamaClient
@@ -25,30 +25,6 @@ class AgentRunOutput:
     content: str
 
 
-def _merge_tools_from_roles(
-    tool_registry: ToolRegistry,
-    source_role_ids: Sequence[str],
-    exclude_tools: set[str] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Callable[..., Any]]]:
-    """Gộp danh sách công cụ từ nhiều vai trò cũ trong core/tools.py (không trùng lặp, giữ nguyên thứ tự)."""
-    excluded = exclude_tools or set()
-    merged_schemas: list[dict[str, Any]] = []
-    merged_handlers: dict[str, Callable[..., Any]] = {}
-    seen: set[str] = set()
-
-    for rid in source_role_ids:
-        schemas, handlers = tool_registry.get_tools_for_role(rid)
-        for schema in schemas:
-            name = schema.get("function", {}).get("name", "")
-            if not name or name in seen or name in excluded:
-                continue
-            if name in handlers:
-                seen.add(name)
-                merged_schemas.append(schema)
-                merged_handlers[name] = handlers[name]
-    return merged_schemas, merged_handlers
-
-
 class RoleAgent:
     """Agent chuyên môn tinh gọn (SysAdmin / Dev / Research / Study) với Static Prefix Caching."""
 
@@ -58,16 +34,21 @@ class RoleAgent:
         system_prompt: str,
         llm_client: OllamaClient,
         tool_registry: ToolRegistry,
-        tool_role_ids: Sequence[str] | None = None,
         exclude_tools: set[str] | None = None,
     ) -> None:
         self.role_id = role_id
         self.llm = llm_client
         self.role_cfg = get_role_config(role_id, model_name=llm_client.model)
-        source_roles = tuple(tool_role_ids) if tool_role_ids else (role_id,)
-        self.tool_schemas, self.tool_handlers = _merge_tools_from_roles(
-            tool_registry, source_roles, exclude_tools=exclude_tools
-        )
+        raw_schemas, raw_handlers = tool_registry.get_tools_for_role(role_id)
+        excluded = exclude_tools or set()
+        if excluded:
+            self.tool_schemas = [
+                s for s in raw_schemas if s.get("function", {}).get("name") not in excluded
+            ]
+            self.tool_handlers = {k: v for k, v in raw_handlers.items() if k not in excluded}
+        else:
+            self.tool_schemas = raw_schemas
+            self.tool_handlers = raw_handlers
         # Static Prefix: cố định phần quy tắc bất biến & định nghĩa vai trò ở đầu system prompt
         # để Ollama tái sử dụng KV Cache giữa các lượt gọi.
         self.system_prompt = f"{ANTI_HALLUCINATION_RULES}\n\n{system_prompt.strip()}"

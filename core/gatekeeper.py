@@ -45,14 +45,17 @@ AGENT_TO_CREW: dict[str, int] = {
 
 CREW_TO_AGENT: dict[int, str] = {v: k for k, v in AGENT_TO_CREW.items()}
 
-SEMANTIC_MIN_SCORE = 0.82
-SEMANTIC_MIN_MARGIN = 0.08
+# Ngưỡng thực nghiệm đã hiệu chỉnh theo hình học không gian vector của model intfloat/multilingual-e5-small
+# (E5 có vùng cosine nền 0.84-0.87 cho câu cùng ngôn ngữ, nên ngưỡng 0.880 + margin 0.018 tách rõ câu rõ ý và câu mơ hồ)
+SEMANTIC_MIN_SCORE = 0.880
+SEMANTIC_MIN_MARGIN = 0.018
 
 # Câu mẫu đại diện cho 5 nhóm định tuyến (nhúng 1 lần bằng model E5 CPU sẵn có, 0 VRAM)
 ROUTE_PROTOTYPES: dict[str, list[str]] = {
     "chat": [
         "Xin chào, hôm nay bạn khỏe không?",
-        "Giải thích khái niệm thuật toán đệ quy là gì?",
+        "Giải thích ngắn gọn khái niệm và so sánh sự khác nhau giữa hai thuật ngữ",
+        "Cho mình một ví dụ ngắn dễ hiểu khi đang học lập trình cơ bản",
         "Dịch đoạn văn tiếng Anh này sang tiếng Việt tự nhiên",
         "Tư vấn cho mình cách quản lý thời gian hiệu quả hơn",
         "Viết giúp mình một đoạn email xin nghỉ phép lịch sự",
@@ -60,43 +63,44 @@ ROUTE_PROTOTYPES: dict[str, list[str]] = {
     ],
     "sysadmin": (
         [
-            "Mở phần mềm Notepad hoặc VS Code trên máy Windows",
+            "Mở phần mềm Notepad, Chrome hoặc VS Code trên máy Windows",
             "Mở trình duyệt Edge truy cập trang chủ YouTube",
-            "Kiểm tra cấu hình CPU, RAM và dung lượng ổ cứng máy tính",
-            "Tìm ứng dụng đã cài đặt trên Windows bằng find_windows_app",
+            "Kiểm tra thông tin cấu hình hệ thống Windows hiện tại trên máy tính",
+            "Tìm đường dẫn hoặc ứng dụng đã cài đặt trên Windows bằng find_windows_app",
             "Cài đặt phần mềm bằng winget trên Windows",
-            "Chạy lệnh PowerShell kiểm tra danh sách tiến trình đang chạy",
+            "Chạy lệnh PowerShell kiểm tra danh sách tiến trình và dung lượng ổ cứng",
         ]
         if _IS_WINDOWS
         else [
             "Mở phần mềm Firefox, Chrome hoặc VS Code trên máy Ubuntu Linux",
             "Mở trình duyệt truy cập trang chủ YouTube",
-            "Kiểm tra cấu hình CPU, RAM và dung lượng ổ cứng máy tính",
-            "Tìm ứng dụng đã cài đặt trên Ubuntu Linux bằng find_windows_app",
+            "Kiểm tra thông tin cấu hình hệ thống Ubuntu Linux hiện tại trên máy tính",
+            "Tìm đường dẫn hoặc launcher ứng dụng đã cài đặt trên máy Ubuntu Linux",
             "Cài đặt phần mềm bằng apt, snap hoặc flatpak trên Ubuntu",
-            "Chạy lệnh Bash kiểm tra danh sách tiến trình đang chạy",
+            "Chạy lệnh Bash kiểm tra danh sách tiến trình và dung lượng ổ cứng",
         ]
     ),
     "dev": [
-        "Viết script Python xử lý dữ liệu và tạo file test pytest trong sandbox",
-        "Debug và sửa lỗi mã nguồn Python đang bị fail test",
-        "Xây dựng ứng dụng bot tự động bằng Python và kiểm thử unit test",
-        "Viết hàm Python đọc ghi JSON và chạy thử trong hộp cát",
-        "Tối ưu hóa đoạn code Python và chụp snapshot Git trước khi sửa",
+        "Viết script Python lưu vào sandbox và chạy kiểm tra in kết quả",
+        "Viết hàm Python lưu thành tệp .py trong sandbox rồi tự chạy thử",
+        "Debug và sửa lỗi mã nguồn Python đang bị fail unit test pytest",
+        "Xây dựng ứng dụng bot tự động bằng Python và kiểm thử trong hộp cát",
+        "Tối ưu hóa đoạn code Python đọc ghi tệp JSON trong sandbox",
     ],
     "research": [
-        "Tìm kiếm trên web giá vàng và tin tức thời sự mới nhất hôm nay",
-        "Tra cứu thông tin mới nhất trên internet về công nghệ AI",
+        "Tra cứu nhanh trên web thông tin mới nhất và nêu nguồn tham khảo",
+        "Tra cứu trên web xem phiên bản mới nhất của phần mềm hoặc ngôn ngữ lập trình",
+        "Tìm kiếm trên internet về giá vàng, thời tiết hoặc tin tức thời sự hôm nay",
+        "Tìm thông tin tài liệu kỹ thuật API, tham số cấu hình và thư viện trên mạng",
         "Tóm tắt nội dung video YouTube hoặc bài viết từ đường link URL",
-        "Phân tích dữ liệu file CSV doanh thu và vẽ biểu đồ thống kê",
-        "Tổng hợp báo cáo nghiên cứu thị trường có trích dẫn nguồn web",
+        "Phân tích dữ liệu file CSV doanh thu và vẽ biểu đồ thống kê báo cáo",
     ],
     "study": [
         "Đọc giáo trình PDF và tóm tắt kiến thức cốt lõi để ôn thi",
         "Tạo bộ slide thuyết trình PowerPoint .pptx từ nội dung tài liệu",
         "Lập dàn ý học tập và xuất ghi chú Markdown vào sandbox",
         "Chuyển đổi tài liệu Markdown Marp thành file trình chiếu slide",
-        "Soạn flashcard và ghi chú ôn tập môn học từ tài liệu có sẵn",
+        "Soạn flashcard và câu hỏi ôn tập môn học từ tài liệu có sẵn",
     ],
 }
 

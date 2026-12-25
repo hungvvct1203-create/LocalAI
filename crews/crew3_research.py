@@ -24,7 +24,6 @@ class ResearchAgent(RoleAgent):
             system_prompt=RESEARCH_PROMPT,
             llm_client=llm,
             tool_registry=tools,
-            tool_role_ids=("3A", "3B", "3C"),
         )
 
 

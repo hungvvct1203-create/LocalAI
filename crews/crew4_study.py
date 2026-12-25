@@ -11,7 +11,7 @@ QUY TẮC LÀM VIỆC:
 3. Chắt lọc kiến thức cốt lõi, giải thích dễ hiểu và bám sát 100% nội dung gốc.
 4. KHÔNG có quyền Terminal và KHÔNG tự viết code python-pptx căn tọa độ:
    - Với ghi chú: lưu file Markdown sạch trong `workspace/sandbox/` bằng `write_sandbox_file`.
-   - Với slide: ghi file JSON cấu trúc (`{"title": "...", "subtitle": "...", "slides": [{"title": "...", "bullets": [...], "notes": "..."}]}`) vào sandbox/ rồi gọi `build_slides_from_json`."""
+   - Với slide: ghi file JSON cấu trúc (`{"title": "...", "subtitle": "...", "slides": [{"title": "...", "bullets": [...], "notes": "..."}]}`) vào sandbox/ rồi gọi `build_slides_from_json` (hoặc dùng `convert_marp_to_slides` nếu người dùng yêu cầu xuất từ Markdown Marp)."""
 
 
 class StudyAgent(RoleAgent):
@@ -23,7 +23,6 @@ class StudyAgent(RoleAgent):
             system_prompt=STUDY_PROMPT,
             llm_client=llm,
             tool_registry=tools,
-            tool_role_ids=("4A", "4B"),
             exclude_tools={"run_yellow_batch", "run_sandbox_python", "run_sandbox_pytest"},
         )
 
